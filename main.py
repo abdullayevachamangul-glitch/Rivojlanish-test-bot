@@ -27,6 +27,8 @@ logging.basicConfig(level=logging.INFO)
 router = Router()
 db_pool: asyncpg.Pool | None = None
 
+ALLOWED_BOOK_EXTENSIONS = (".pdf", ".docx", ".doc")
+
 
 class AdminStates(StatesGroup):
     waiting_book_input = State()
@@ -305,7 +307,7 @@ async def admin_add_book_start(message: Message, state: FSMContext):
         return
     await state.set_state(AdminStates.waiting_book_input)
     await message.answer(
-        "📖 Kitob **PDF faylini** yuboring (xohlasangiz izohida nomini yozing) yoki shunchaki kitob nomini yuboring.\n"
+        "📖 Kitob faylini (**PDF, DOCX yoki DOC**) yuboring (xohlasangiz izohida nomini yozing) yoki shunchaki kitob nomini yuboring.\n"
         "Bekor qilish uchun /start bosing.",
         parse_mode="Markdown",
     )
@@ -323,8 +325,10 @@ async def admin_add_book_save(message: Message, state: FSMContext):
     if message.document:
         doc = message.document
         file_name = doc.file_name or "kitob.pdf"
-        if not file_name.lower().endswith(".pdf"):
-            await message.answer("❗ Hozircha faqat PDF fayl yuklang.")
+        if not file_name.lower().endswith(ALLOWED_BOOK_EXTENSIONS):
+            await message.answer(
+                "❗ Faqat PDF, DOCX yoki DOC formatdagi fayl yuklang."
+            )
             return
         file_id = doc.file_id
         caption = (message.caption or "").strip()
@@ -332,7 +336,9 @@ async def admin_add_book_save(message: Message, state: FSMContext):
     else:
         text = (message.text or "").strip()
         if not text:
-            await message.answer("❗ Kitob nomini yozing yoki PDF fayl yuboring.")
+            await message.answer(
+                "❗ Kitob nomini yozing yoki PDF/DOCX/DOC fayl yuboring."
+            )
             return
         title = text
 
@@ -348,7 +354,11 @@ async def admin_add_book_save(message: Message, state: FSMContext):
             file_name,
         )
     await state.clear()
-    status_line = f"📎 Fayl: `{file_name}`" if file_id else "ℹ️ Faqat nom saqlandi (PDF biriktirilmagan)."
+    status_line = (
+        f"📎 Fayl: `{file_name}`"
+        if file_id
+        else "ℹ️ Faqat nom saqlandi (fayl biriktirilmagan)."
+    )
     await message.answer(
         f"✅ Kitob saqlandi: **{title}** (ID: `{book_id}`)\n{status_line}",
         parse_mode="Markdown",
@@ -541,7 +551,7 @@ async def my_stats(message: Message):
 async def coming_soon(message: Message):
     is_admin_user = is_admin(message.from_user.id)
     extra = (
-        "\n\n🛠 Admin eslatmasi: **🛠 Admin panel** orqali PDF kitob yuklashingiz va **📚 Kitoblarim** da oʻchirishingiz mumkin. Yoʻnalish → Kitob → Mavzu va 50/75 mock keyingi bosqichda ulanadi."
+        "\n\n🛠 Admin eslatmasi: **🛠 Admin panel** orqali PDF/DOCX/DOC kitob yuklashingiz va **📚 Kitoblarim** da oʻchirishingiz mumkin. Yoʻnalish → Kitob → Mavzu va 50/75 mock keyingi bosqichda ulanadi."
         if is_admin_user
         else ""
     )
