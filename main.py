@@ -54,6 +54,14 @@ DEFAULT_DIRECTIONS = [
     ("Boshqa", 99),
 ]
 
+MOCK_FORMAT_LABELS = {
+    "apply": "Qoʻllay olish (amaliy keys)",
+    "match": "Moslashtirish (tushuncha/holat)",
+    "judgments": "Hukmlar orasidan saralab olish",
+    "logic": "Mantiqan fikrlash (tahlil/xulosa)",
+    "mixed": "4 ta format aralash (attestatsiya)",
+}
+
 active_sessions: dict[int, dict] = {}
 
 
@@ -63,17 +71,19 @@ class AdminStates(StatesGroup):
     waiting_credit_input = State()
     waiting_broadcast = State()
 
-    # Mavzuli savollar (qo'lda va AI)
+    # Mavzuli savollar
     waiting_manual_q_text = State()
     waiting_ai_difficulty = State()
     waiting_ai_count = State()
-
-    # Mavzuli savolni tahrirlash
     waiting_edit_q_text = State()
     waiting_edit_q_options = State()
     waiting_edit_q_answer = State()
 
+    # Mock manbalar (spetsifikatsiya + 3 yo'nalish kitoblari)
+    waiting_resource_file = State()
+
     # Mock umumiy baza: AI, Qo'lda, DOCX
+    waiting_mock_ai_format = State()
     waiting_mock_ai_difficulty = State()
     waiting_mock_ai_count = State()
     waiting_mock_manual_text = State()
@@ -144,22 +154,35 @@ async def init_db(pool: asyncpg.Pool):
                 is_approved BOOLEAN DEFAULT FALSE
             );
 
-            -- ALOHIDA UMUMIY MOCK BAZA (mavzuli questions bilan aralashmaydi)
+            -- MOCK MANBALAR: spec | specialty | standard | pedagogy
+            CREATE TABLE IF NOT EXISTS mock_resources (
+                id SERIAL PRIMARY KEY,
+                kind TEXT NOT NULL, -- spec | specialty | standard | pedagogy
+                title TEXT NOT NULL,
+                file_id TEXT,
+                file_name TEXT,
+                extracted_text TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT NOW()
+            );
+
+            -- ALOHIDA UMUMIY MOCK BAZA
             CREATE TABLE IF NOT EXISTS mock_bank (
                 id SERIAL PRIMARY KEY,
                 category TEXT NOT NULL DEFAULT 'specialty', -- specialty | standard | pedagogy
                 source TEXT NOT NULL DEFAULT 'manual',    -- ai | manual | docx
+                format_type TEXT NOT NULL DEFAULT 'mixed',
                 question_text TEXT NOT NULL,
                 option_a TEXT NOT NULL,
                 option_b TEXT NOT NULL,
                 option_c TEXT NOT NULL,
                 option_d TEXT NOT NULL,
                 correct_option TEXT NOT NULL,
-                is_approved BOOLEAN DEFAULT TRUE,
+                is_approved BOOLEAN DEFAULT FALSE,
                 created_at TIMESTAMP DEFAULT NOW()
             );
+            ALTER TABLE mock_bank ADD COLUMN IF NOT EXISTS format_type TEXT NOT NULL DEFAULT 'mixed';
 
-            -- Foydalanuvchi oldin yechgan mock savollar (takrorlanmaslik kafolati)
+            -- Foydalanuvchi oldin yechgan mock savollar
             CREATE TABLE IF NOT EXISTS user_mock_seen_questions (
                 user_id BIGINT REFERENCES users(user_id) ON DELETE CASCADE,
                 mock_question_id BIGINT REFERENCES mock_bank(id) ON DELETE CASCADE,
@@ -193,23 +216,9 @@ async def init_db(pool: asyncpg.Pool):
 def sub_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="📢 Kanalga aʼzo boʻlish",
-                    url=f"https://t.me/{REQUIRED_CHANNEL.lstrip('@')}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="👥 Guruhga qoʻshilish",
-                    url=f"https://t.me/{REQUIRED_GROUP.lstrip('@')}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="✅ Obunani tekshirish", callback_data="check_sub"
-                )
-            ],
+            [InlineKeyboardButton(text="📢 Kanalga aʼzo boʻlish", url=f"https://t.me/{REQUIRED_CHANNEL.lstrip('@')}")],
+            [InlineKeyboardButton(text="👥 Guruhga qoʻshilish", url=f"https://t.me/{REQUIRED_GROUP.lstrip('@')}")],
+            [InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")],
         ]
     )
 
@@ -228,6 +237,7 @@ def admin_menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📈 Statistika"), KeyboardButton(text="🧩 Mock baza (AI/Qoʻlda/DOCX)")],
+            [KeyboardButton(text="🗂 Mock manbalar (Spets. & Kitob)")],
             [KeyboardButton(text="📖 Kitob qoʻshish"), KeyboardButton(text="📌 Mavzu qoʻshish")],
             [KeyboardButton(text="📚 Kitoblarim"), KeyboardButton(text="🤖 AI savol yaratish")],
             [KeyboardButton(text="✍️ Qoʻlda savol qoʻshish"), KeyboardButton(text="📝 Savollar bazasi")],
@@ -238,10 +248,22 @@ def admin_menu() -> ReplyKeyboardMarkup:
     )
 
 
+def mock_resources_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🗺 Spetsifikatsiya (xarita) yuklash", callback_data="res_add:spec")],
+            [InlineKeyboardButton(text="📘 Mutaxassislik kitobi yuklash", callback_data="res_add:specialty")],
+            [InlineKeyboardButton(text="📗 Kasb standarti yuklash", callback_data="res_add:standard")],
+            [InlineKeyboardButton(text="📙 Pedagogik mahorat kitobi yuklash", callback_data="res_add:pedagogy")],
+            [InlineKeyboardButton(text="📋 Yuklangan manbalar roʻyxati", callback_data="res_list")],
+        ]
+    )
+
+
 def mock_admin_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🤖 AI bilan mock savol", callback_data="mb_ai_cat")],
+            [InlineKeyboardButton(text="🤖 AI bilan mock savol (manba + format)", callback_data="mb_ai_cat")],
             [InlineKeyboardButton(text="✍️ Qoʻlda mock savol", callback_data="mb_man_cat")],
             [InlineKeyboardButton(text="📄 Word (.docx) yuklash", callback_data="mb_docx_cat")],
             [InlineKeyboardButton(text="📋 Mock savollarni koʻrish", callback_data="mb_list:0")],
@@ -251,6 +273,18 @@ def mock_admin_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🗑 AI oʻchirish", callback_data="mb_purge_ask:ai"),
             ],
             [InlineKeyboardButton(text="🧹 Barcha mock bazani tozalash", callback_data="mb_purge_ask:all")],
+        ]
+    )
+
+
+def mock_format_kb(prefix: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🛠 Qoʻllay olish (keys)", callback_data=f"{prefix}:apply")],
+            [InlineKeyboardButton(text="🔗 Moslashtirish", callback_data=f"{prefix}:match")],
+            [InlineKeyboardButton(text="⚖️ Hukmlar orasidan saralash", callback_data=f"{prefix}:judgments")],
+            [InlineKeyboardButton(text="🧠 Mantiqan fikrlash", callback_data=f"{prefix}:logic")],
+            [InlineKeyboardButton(text="🎯 4 ta format aralash", callback_data=f"{prefix}:mixed")],
         ]
     )
 
@@ -306,9 +340,7 @@ def difficulty_kb(prefix: str) -> InlineKeyboardMarkup:
 
 def book_delete_kb(book_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="🗑 Oʻchirish", callback_data=f"del_book_ask:{book_id}")]
-        ]
+        inline_keyboard=[[InlineKeyboardButton(text="🗑 Oʻchirish", callback_data=f"del_book_ask:{book_id}")]]
     )
 
 
@@ -360,7 +392,6 @@ async def claim_referral_if_eligible(conn: asyncpg.Connection, user_id: int) -> 
         )
         if not row or row["referral_claimed"] or not row["referrer_id"]:
             return False
-
         ref_id = row["referrer_id"]
         ref_row = await conn.fetchrow(
             "SELECT user_id, referral_count FROM users WHERE user_id = $1 FOR UPDATE",
@@ -368,24 +399,13 @@ async def claim_referral_if_eligible(conn: asyncpg.Connection, user_id: int) -> 
         )
         if not ref_row:
             return False
-
         new_count = ref_row["referral_count"] + 1
         grant_credit = 1 if new_count % REFERRALS_FOR_MOCK_CREDIT == 0 else 0
-
         await conn.execute(
-            """
-            UPDATE users
-            SET referral_count = $1, mock_credits = mock_credits + $2
-            WHERE user_id = $3
-            """,
-            new_count,
-            grant_credit,
-            ref_id,
+            "UPDATE users SET referral_count=$1, mock_credits=mock_credits+$2 WHERE user_id=$3",
+            new_count, grant_credit, ref_id,
         )
-        await conn.execute(
-            "UPDATE users SET referral_claimed = TRUE WHERE user_id = $1",
-            user_id,
-        )
+        await conn.execute("UPDATE users SET referral_claimed=TRUE WHERE user_id=$1", user_id)
         return True
 
 
@@ -427,14 +447,12 @@ def parse_manual_question(raw: str) -> dict | None:
     q_text = re.sub(r"^\d+\s*[\)\.\-]\s*", "", " ".join(lines[:-5]).strip()).strip()
     if not q_text:
         return None
-
     opts = {}
     for letter, line in zip(("A", "B", "C", "D"), opt_lines):
         cleaned = re.sub(rf"^{letter}\s*[\)\.\:]\s*", "", line, flags=re.I).strip()
         if not cleaned:
             return None
         opts[letter] = cleaned
-
     q = {
         "question_text": q_text,
         "option_a": opts["A"],
@@ -462,9 +480,34 @@ def parse_questions_from_text(full_text: str) -> list[dict]:
     return parsed
 
 
+def extract_text_from_bytes(file_name: str, file_bytes: bytes) -> str:
+    lower = (file_name or "").lower()
+    if lower.endswith(".docx"):
+        from docx import Document
+        doc = Document(io.BytesIO(file_bytes))
+        parts = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+        for table in doc.tables:
+            for row in table.rows:
+                row_txt = " ".join(c.text.strip() for c in row.cells if c.text.strip())
+                if row_txt:
+                    parts.append(row_txt)
+        return "\n".join(parts)[:18000]
+    if lower.endswith(".pdf"):
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(file_bytes))
+        parts = []
+        for page in reader.pages[:40]:
+            t = (page.extract_text() or "").strip()
+            if t:
+                parts.append(t)
+            if sum(len(x) for x in parts) > 18000:
+                break
+        return "\n".join(parts)[:18000]
+    return ""
+
+
 def extract_docx_questions(file_bytes: bytes) -> list[dict]:
     from docx import Document
-
     doc = Document(io.BytesIO(file_bytes))
     lines = [p.text.strip() for p in doc.paragraphs]
     for table in doc.tables:
@@ -475,27 +518,52 @@ def extract_docx_questions(file_bytes: bytes) -> list[dict]:
     return parse_questions_from_text("\n".join(lines))
 
 
-async def generate_ai_questions(
-    book_title: str, topic_title: str, count: int, difficulty: str = "medium"
+async def generate_mock_ai_questions(
+    category: str,
+    format_type: str,
+    difficulty: str,
+    count: int,
+    spec_text: str,
+    source_text: str,
 ) -> list[dict]:
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY sozlanmagan.")
     from google import genai
 
-    difficulty_map = {
-        "easy": "OSON daraja: asosiy tushuncha, ta'rif va faktlarni eslab qolish.",
-        "medium": "O'RTA daraja: tushunchalarni taqqoslash va farqlash.",
-        "hard": "QIYIN (keys/situatsion) daraja: amaliy vaziyat tahlili.",
-        "mixed": "ARALASH attestatsiya darajasi: 30% oson, 40% o'rta, 30% qiyin.",
+    cat_names = {
+        "specialty": "Mutaxassislik (psixologiya)",
+        "standard": "Kasbiy standart",
+        "pedagogy": "Pedagogik mahorat",
     }
-    client = genai.Client(api_key=GEMINI_API_KEY)
+    format_instructions = {
+        "apply": "Har bir savolni QO'LLAY OLISH formatida tuz: amaliy keys/vaziyat berib, psixolog qanday harakat qilishi kerakligini so'ra.",
+        "match": "Har bir savolni MOSLASHTIRISH formatida tuz: tushuncha, belgi, tamoyil yoki bosqichni vaziyat/ta'rif bilan to'g'ri moslashtirishni talab qil.",
+        "judgments": "Har bir savolni HUKMLAR ORASIDAN SARALAB OLISH formatida tuz: I, II, III, IV hukmlar berib, qaysi hukmlar to'g'ri/noto'g'ri ekanini aniqlashtir.",
+        "logic": "Har bir savolni MANTIQIY FIKRLASH formatida tuz: sabab-oqibat, istisno yoki ziddiyatli dalilni tahlil qilib xulosa chiqartir.",
+        "mixed": "4 ta formatni (qo'llay olish, moslashtirish, hukmlar orasidan saralash, mantiqan fikrlash) teng taqsimlab aralash tuz.",
+    }
+    diff_map = {
+        "easy": "Oson-tayanch",
+        "medium": "O'rta-tahliliy",
+        "hard": "Qiyin-attestatsiya keys",
+        "mixed": "Aralash (oson/o'rta/qiyin)",
+    }
+
     prompt = (
-        f"Psixologiya attestatsiyasi uchun o'zbek tilida (lotin) {count} ta test savoli tuz.\n"
-        f"Bo'lim: {book_title}\nMavzu: {topic_title}\n"
-        f"Daraja: {difficulty_map.get(difficulty, difficulty_map['medium'])}\n"
-        "Variantlar uzunligi va mazmuni bir xil bo'lsin. Shablon/namuna matn ishlatma. Faqat JSON massiv qaytar: "
-        '[{"question":"...","A":"...","B":"...","C":"...","D":"...","correct":"B"}]'
+        f"Sen O'zbekiston psixologlari attestatsiyasi uchun test metodologisan.\n"
+        f"Bo'lim: {cat_names.get(category, category)}\n"
+        f"Soni: {count} ta | Qiyinlik: {diff_map.get(difficulty, difficulty)}\n"
+        f"Format talabi: {format_instructions.get(format_type, format_instructions['mixed'])}\n"
+        "MUHIM QOIDALAR:\n"
+        "1. Savollar faqat quyidagi SPETSIFIKATSIYA (xarita) va MANBA ADABIYOTLAR asosida tuzilsin.\n"
+        "2. Variantlar (A, B, C, D) uzunligi va mazmuniy nozikligi bo'yicha bir xil bo'lsin; shablon/namuna matn yozma.\n"
+        "3. Faqat JSON massiv qaytar: "
+        '[{"question":"...","A":"...","B":"...","C":"...","D":"...","correct":"B"}]\n\n'
+        f"SPETSIFIKATSIYA (XARITA):\n{spec_text[:6000] if spec_text else 'Kiritilmagan'}\n\n"
+        f"MANBA ADABIYOTLAR:\n{source_text[:10000] if source_text else 'Kiritilmagan'}"
     )
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
     response = await asyncio.to_thread(
         client.models.generate_content, model=GEMINI_MODEL, contents=prompt
     )
@@ -522,28 +590,24 @@ async def generate_ai_questions(
     return result
 
 
+async def generate_ai_questions(book_title: str, topic_title: str, count: int, difficulty: str = "medium") -> list[dict]:
+    return await generate_mock_ai_questions("specialty", "mixed", difficulty, count, "", f"Kitob: {book_title}\nMavzu: {topic_title}")
+
+
 async def generate_mock_ai_feedback(answers_log: list[dict], score: int, total: int) -> str:
     if not GEMINI_API_KEY:
         return "ℹ️ AI tahlili uchun GEMINI_API_KEY sozlanmagan."
     from google import genai
-
     wrong = [x for x in answers_log if not x["is_correct"]]
     if not wrong:
         return "🎉 Barcha savollar toʻgʻri! Attestatsiyaga tayyorgarligingiz yuqori."
-
-    lines = [
-        f"{i}) {x['question']} | Siz: {x['chosen']} | To'g'ri: {x['correct']}"
-        for i, x in enumerate(wrong[:15], 1)
-    ]
+    lines = [f"{i}) {x['question']} | Siz: {x['chosen']} | To'g'ri: {x['correct']}" for i, x in enumerate(wrong[:15], 1)]
     prompt = (
         f"Psixologiya attestatsiyasi eksperti sifatida {total} dan {score} ball olgan foydalanuvchiga "
-        "o'zbek tilida (lotin) xato savollarning qisqa izohi va 3-4 ta aniq tavsiya yoz:\n"
-        + "\n".join(lines)
+        "o'zbek tilida (lotin) xato savollarning qisqa izohi va 3-4 ta aniq tavsiya yoz:\n" + "\n".join(lines)
     )
     client = genai.Client(api_key=GEMINI_API_KEY)
-    response = await asyncio.to_thread(
-        client.models.generate_content, model=GEMINI_MODEL, contents=prompt
-    )
+    response = await asyncio.to_thread(client.models.generate_content, model=GEMINI_MODEL, contents=prompt)
     return (response.text or "").strip() or "Tahlil tayyorlab boʻlmadi."
 
 
@@ -558,36 +622,22 @@ async def cmd_start(message: Message, bot: Bot, state: FSMContext):
     parts = (message.text or "").split(maxsplit=1)
     ref_id = (
         int(parts[1].removeprefix("ref_"))
-        if (
-            len(parts) == 2
-            and parts[1].startswith("ref_")
-            and parts[1].removeprefix("ref_").isdigit()
-            and int(parts[1].removeprefix("ref_")) != user.id
-        )
+        if (len(parts) == 2 and parts[1].startswith("ref_") and parts[1].removeprefix("ref_").isdigit() and int(parts[1].removeprefix("ref_")) != user.id)
         else None
     )
-
     async with db_pool.acquire() as conn:
-        existing = await conn.fetchrow("SELECT user_id, referrer_id FROM users WHERE user_id = $1", user.id)
+        existing = await conn.fetchrow("SELECT user_id, referrer_id FROM users WHERE user_id=$1", user.id)
         if not existing:
-            await conn.execute(
-                "INSERT INTO users (user_id, username, full_name, referrer_id) VALUES ($1, $2, $3, $4)",
-                user.id, user.username, user.full_name, ref_id,
-            )
+            await conn.execute("INSERT INTO users (user_id, username, full_name, referrer_id) VALUES ($1,$2,$3,$4)", user.id, user.username, user.full_name, ref_id)
         elif existing["referrer_id"] is None and ref_id is not None:
-            await conn.execute("UPDATE users SET referrer_id = $1 WHERE user_id = $2", ref_id, user.id)
+            await conn.execute("UPDATE users SET referrer_id=$1 WHERE user_id=$2", ref_id, user.id)
         subscribed = await is_subscribed(bot, user.id)
         if subscribed:
             await claim_referral_if_eligible(conn, user.id)
-
     if not subscribed:
         await send_sub_required(message)
         return
-    await message.answer(
-        "✨ Assalomu alaykum! **Rivojlanish Maktabi Test** botiga xush kelibsiz.",
-        parse_mode="Markdown",
-        reply_markup=main_menu(user.id),
-    )
+    await message.answer("✨ Assalomu alaykum! **Rivojlanish Maktabi Test** botiga xush kelibsiz.", parse_mode="Markdown", reply_markup=main_menu(user.id))
 
 
 @router.callback_query(F.data == "check_sub")
@@ -622,18 +672,95 @@ async def admin_stats(message: Message):
         return
     async with db_pool.acquire() as conn:
         users_cnt = await conn.fetchval("SELECT COUNT(*) FROM users")
-        books_cnt = await conn.fetchval("SELECT COUNT(*) FROM books")
-        topics_cnt = await conn.fetchval("SELECT COUNT(*) FROM topics")
-        q_total = await conn.fetchval("SELECT COUNT(*) FROM questions")
-        mb_spec = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE category='specialty'")
-        mb_std = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE category='standard'")
-        mb_ped = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE category='pedagogy'")
+        res_cnt = await conn.fetchval("SELECT COUNT(*) FROM mock_resources")
+        spec_res = await conn.fetchval("SELECT COUNT(*) FROM mock_resources WHERE kind='spec'")
+        mb_total = await conn.fetchval("SELECT COUNT(*) FROM mock_bank")
+        mb_appr = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE is_approved=TRUE")
     await message.answer(
-        f"📈 **Statistika**\n👤 Foydalanuvchilar: {users_cnt}\n📚 Kitoblar: {books_cnt} | 📌 Mavzular: {topics_cnt}\n"
-        f"❓ Mavzuli savollar: {q_total}\n🧩 Mock baza: {mb_spec + mb_std + mb_ped} ta "
-        f"(Mutax: {mb_spec}, Standart: {mb_std}, Ped: {mb_ped})",
+        f"📈 **Statistika**\n👤 Foydalanuvchilar: {users_cnt}\n"
+        f"🗂 Mock manbalar: {res_cnt} ta (spetsifikatsiya: {spec_res})\n"
+        f"🧩 Mock baza: {mb_total} ta (tasdiqlangan: {mb_appr})",
         parse_mode="Markdown",
     )
+
+
+# ---------------- MOCK MANBALAR (SPETSIFIKATSIYA & 3 KITOB) ----------------
+
+@router.message(F.text == "🗂 Mock manbalar (Spets. & Kitob)")
+async def mock_resources_menu(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer(
+        "🗂 **Mock test manbalari**\nAvval spetsifikatsiya (xarita), keyin mutaxassislik, kasb standarti va pedagogik mahorat kitoblarini yuklang.",
+        parse_mode="Markdown",
+        reply_markup=mock_resources_kb(),
+    )
+
+
+@router.callback_query(F.data.startswith("res_add:"))
+async def cb_res_add(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    kind = call.data.split(":")[1]
+    await state.update_data(res_kind=kind)
+    await state.set_state(AdminStates.waiting_resource_file)
+    await call.message.edit_text(f"📎 `{kind}` uchun **PDF yoki DOCX** fayl yuboring (yoki matnli izoh):")
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_resource_file)
+async def save_mock_resource(message: Message, state: FSMContext, bot: Bot):
+    if not is_admin(message.from_user.id):
+        return
+    kind = (await state.get_data())["res_kind"]
+    file_id = file_name = extracted = ""
+    title = (message.caption or message.text or "").strip()
+
+    if message.document:
+        file_name = message.document.file_name or "manba.docx"
+        if not file_name.lower().endswith(ALLOWED_BOOK_EXTENSIONS):
+            await message.answer("❗ Faqat PDF, DOCX yoki DOC yuklang.")
+            return
+        file_id = message.document.file_id
+        title = title or file_name
+        msg = await message.answer("⏳ Fayl matni oʻqilmoqda...")
+        f = await bot.get_file(file_id)
+        buf = io.BytesIO()
+        await bot.download_file(f.file_path, buf)
+        extracted = await asyncio.to_thread(extract_text_from_bytes, file_name, buf.getvalue())
+        await msg.delete()
+    else:
+        if not title:
+            await message.answer("❗ Fayl yoki matn yuboring.")
+            return
+        extracted = title[:18000]
+        title = title[:60]
+
+    async with db_pool.acquire() as conn:
+        res_id = await conn.fetchval(
+            "INSERT INTO mock_resources (kind, title, file_id, file_name, extracted_text) VALUES ($1,$2,$3,$4,$5) RETURNING id",
+            kind, title, file_id, file_name, extracted,
+        )
+    await state.clear()
+    await message.answer(
+        f"✅ Manba saqlandi (`{kind}`, ID: `{res_id}`): **{title}**\nOʻqilgan matn: {len(extracted)} belgi.",
+        parse_mode="Markdown",
+        reply_markup=admin_menu(),
+    )
+
+
+@router.callback_query(F.data == "res_list")
+async def cb_res_list(call: CallbackQuery):
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT id, kind, title, LENGTH(extracted_text) AS txt_len FROM mock_resources ORDER BY id DESC LIMIT 20")
+    if not rows:
+        await call.answer("📭 Hali manba yuklanmagan.", show_alert=True)
+        return
+    lines = ["📋 Yuklangan mock manbalar:"]
+    for r in rows:
+        lines.append(f"#{r['id']} [{r['kind']}] {r['title']} ({r['txt_len']} belgi)")
+    await call.message.answer("\n".join(lines))
+    await call.answer()
 
 
 # ---------------- MOCK UMUMIY BAZA (AI / QO'LDA / DOCX / BOSHQARUV) ----------------
@@ -642,11 +769,7 @@ async def admin_stats(message: Message):
 async def mock_bank_menu(message: Message):
     if not is_admin(message.from_user.id):
         return
-    await message.answer(
-        "🧩 **Mock umumiy bazasi** — savol qoʻshish yoki xato yuklanganlarni boshqarish:",
-        parse_mode="Markdown",
-        reply_markup=mock_admin_kb(),
-    )
+    await message.answer("🧩 **Mock umumiy bazasi** — AI (manba + format), Qoʻlda, DOCX va boshqaruv:", parse_mode="Markdown", reply_markup=mock_admin_kb())
 
 
 @router.callback_query(F.data == "mb_stats")
@@ -655,29 +778,14 @@ async def cb_mb_stats(call: CallbackQuery):
         s = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE category='specialty'")
         st = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE category='standard'")
         p = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE category='pedagogy'")
-        d = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE source='docx'")
-        ai = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE source='ai'")
-    await call.answer(
-        f"Mutax:{s} | Standart:{st} | Ped:{p}\nDOCX:{d} | AI:{ai}",
-        show_alert=True,
-    )
+        appr = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE is_approved=TRUE")
+    await call.answer(f"Mutax:{s} | Standart:{st} | Ped:{p} | Tasdiq:{appr}", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("mb_purge_ask:"))
 async def cb_mb_purge_ask(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return
     target = call.data.split(":")[1]
-    label = {
-        "docx": "DOCX orqali yuklangan barcha mock savollar",
-        "ai": "AI orqali yaratilgan barcha mock savollar",
-        "all": "BUTUN mock baza va koʻrilgan tarix",
-    }.get(target, target)
-    await call.message.edit_text(
-        f"⚠️ **{label}** oʻchirilsinmi?",
-        parse_mode="Markdown",
-        reply_markup=mock_purge_confirm_kb(target),
-    )
+    await call.message.edit_text(f"⚠️ `{target}` mock savollar oʻchirilsinmi?", parse_mode="Markdown", reply_markup=mock_purge_confirm_kb(target))
     await call.answer()
 
 
@@ -689,46 +797,26 @@ async def cb_mb_purge_no(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("mb_purge_yes:"))
 async def cb_mb_purge_yes(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return
     target = call.data.split(":")[1]
     async with db_pool.acquire() as conn:
         async with conn.transaction():
             if target == "docx":
-                deleted = await conn.fetchval(
-                    "WITH d AS (DELETE FROM mock_bank WHERE source='docx' RETURNING 1) SELECT COUNT(*) FROM d"
-                )
+                deleted = await conn.fetchval("WITH d AS (DELETE FROM mock_bank WHERE source='docx' RETURNING 1) SELECT COUNT(*) FROM d")
             elif target == "ai":
-                deleted = await conn.fetchval(
-                    "WITH d AS (DELETE FROM mock_bank WHERE source='ai' RETURNING 1) SELECT COUNT(*) FROM d"
-                )
+                deleted = await conn.fetchval("WITH d AS (DELETE FROM mock_bank WHERE source='ai' RETURNING 1) SELECT COUNT(*) FROM d")
             else:
-                deleted = await conn.fetchval(
-                    "WITH d AS (DELETE FROM mock_bank RETURNING 1) SELECT COUNT(*) FROM d"
-                )
+                deleted = await conn.fetchval("WITH d AS (DELETE FROM mock_bank RETURNING 1) SELECT COUNT(*) FROM d")
                 await conn.execute("DELETE FROM user_mock_seen_questions")
-    await call.message.edit_text(
-        f"🗑 Oʻchirildi: **{deleted} ta** mock savol.",
-        parse_mode="Markdown",
-        reply_markup=mock_admin_kb(),
-    )
+    await call.message.edit_text(f"🗑 Oʻchirildi: **{deleted} ta**", parse_mode="Markdown", reply_markup=mock_admin_kb())
     await call.answer()
 
 
 @router.callback_query(F.data.startswith("mb_list:"))
 async def cb_mb_list(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return
     offset = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
-            """
-            SELECT id, category, source, question_text, option_a, option_b, option_c, option_d,
-                   correct_option, is_approved
-            FROM mock_bank
-            ORDER BY id DESC
-            LIMIT 5 OFFSET $1
-            """,
+            "SELECT id, category, source, format_type, question_text, option_a, option_b, option_c, option_d, correct_option, is_approved FROM mock_bank ORDER BY id DESC LIMIT 5 OFFSET $1",
             offset,
         )
     if not rows:
@@ -736,19 +824,13 @@ async def cb_mb_list(call: CallbackQuery):
         return
     for r in rows:
         st = "✅" if r["is_approved"] else "⏳"
-        txt = (
-            f"MOCK #{r['id']} | {st} | `{r['category']}` | `{r['source']}`\n"
-            f"**{r['question_text']}**\n"
-            f"A) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\n"
-            f"Javob: **{r['correct_option']}**"
+        await call.message.answer(
+            f"MOCK #{r['id']} | {st} | `{r['category']}` | `{r['format_type']}` | `{r['source']}`\n"
+            f"**{r['question_text']}**\nA) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\nJavob: **{r['correct_option']}**",
+            parse_mode="Markdown",
+            reply_markup=mock_question_manage_kb(r["id"], r["is_approved"]),
         )
-        await call.message.answer(txt, parse_mode="Markdown", reply_markup=mock_question_manage_kb(r["id"], r["is_approved"]))
-    nav = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="➡️ Keyingi 5 ta", callback_data=f"mb_list:{offset + 5}")]
-        ]
-    )
-    await call.message.answer("Sahifalash:", reply_markup=nav)
+    await call.message.answer("Sahifalash:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="➡️ Keyingi 5 ta", callback_data=f"mb_list:{offset + 5}")]]))
     await call.answer()
 
 
@@ -775,7 +857,7 @@ async def cb_mq_del(call: CallbackQuery):
     q_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
         await conn.execute("DELETE FROM mock_bank WHERE id=$1", q_id)
-    await call.message.edit_text(f"🗑 Mock savol #{q_id} oʻchirildi.", parse_mode="Markdown")
+    await call.message.edit_text(f"🗑 Mock savol #{q_id} oʻchirildi.")
     await call.answer()
 
 
@@ -783,7 +865,7 @@ async def cb_mq_del(call: CallbackQuery):
 async def cb_mq_edit_txt(call: CallbackQuery, state: FSMContext):
     await state.update_data(edit_mq_id=int(call.data.split(":")[1]))
     await state.set_state(AdminStates.waiting_mq_edit_text)
-    await call.message.answer("✏️ Yangi mock savol matnini yuboring:")
+    await call.message.answer("✏️ Yangi savol matni:")
     await call.answer()
 
 
@@ -793,14 +875,14 @@ async def save_mq_edit_text(message: Message, state: FSMContext):
     async with db_pool.acquire() as conn:
         await conn.execute("UPDATE mock_bank SET question_text=$1 WHERE id=$2", (message.text or "").strip(), q_id)
     await state.clear()
-    await message.answer(f"✅ Mock savol #{q_id} matni yangilandi.", reply_markup=admin_menu())
+    await message.answer(f"✅ #{q_id} matni yangilandi.", reply_markup=admin_menu())
 
 
 @router.callback_query(F.data.startswith("mq_edit_opt:"))
 async def cb_mq_edit_opt(call: CallbackQuery, state: FSMContext):
     await state.update_data(edit_mq_id=int(call.data.split(":")[1]))
     await state.set_state(AdminStates.waiting_mq_edit_options)
-    await call.message.answer("🔤 4 qatorda variantlar (A, B, C, D):")
+    await call.message.answer("🔤 4 qatorda variantlar:")
     await call.answer()
 
 
@@ -808,23 +890,19 @@ async def cb_mq_edit_opt(call: CallbackQuery, state: FSMContext):
 async def save_mq_edit_options(message: Message, state: FSMContext):
     lines = [re.sub(r"^[ABCD]\s*[\)\.\:]\s*", "", ln.strip(), flags=re.I) for ln in (message.text or "").splitlines() if ln.strip()]
     if len(lines) != 4:
-        await message.answer("❗ 4 qator boʻlsin.")
         return
     q_id = (await state.get_data())["edit_mq_id"]
     async with db_pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE mock_bank SET option_a=$1,option_b=$2,option_c=$3,option_d=$4 WHERE id=$5",
-            lines[0], lines[1], lines[2], lines[3], q_id,
-        )
+        await conn.execute("UPDATE mock_bank SET option_a=$1,option_b=$2,option_c=$3,option_d=$4 WHERE id=$5", lines[0], lines[1], lines[2], lines[3], q_id)
     await state.clear()
-    await message.answer(f"✅ Mock savol #{q_id} variantlari yangilandi.", reply_markup=admin_menu())
+    await message.answer(f"✅ #{q_id} variantlari yangilandi.", reply_markup=admin_menu())
 
 
 @router.callback_query(F.data.startswith("mq_edit_ans:"))
 async def cb_mq_edit_ans(call: CallbackQuery, state: FSMContext):
     await state.update_data(edit_mq_id=int(call.data.split(":")[1]))
     await state.set_state(AdminStates.waiting_mq_edit_answer)
-    await call.message.answer("🎯 Toʻgʻri javob (A/B/C/D):")
+    await call.message.answer("🎯 Javob (A/B/C/D):")
     await call.answer()
 
 
@@ -837,7 +915,7 @@ async def save_mq_edit_answer(message: Message, state: FSMContext):
     async with db_pool.acquire() as conn:
         await conn.execute("UPDATE mock_bank SET correct_option=$1 WHERE id=$2", ans, q_id)
     await state.clear()
-    await message.answer(f"✅ Mock savol #{q_id} javobi -> {ans}.", reply_markup=admin_menu())
+    await message.answer(f"✅ #{q_id} javobi -> {ans}.", reply_markup=admin_menu())
 
 
 @router.callback_query(F.data == "mb_ai_cat")
@@ -849,6 +927,14 @@ async def cb_mb_ai_cat(call: CallbackQuery):
 @router.callback_query(F.data.startswith("mb_aic:"))
 async def cb_mb_aic(call: CallbackQuery, state: FSMContext):
     await state.update_data(mb_cat=call.data.split(":")[1])
+    await state.set_state(AdminStates.waiting_mock_ai_format)
+    await call.message.edit_text("📐 Test formatini tanlang:", reply_markup=mock_format_kb("mb_aif"))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("mb_aif:"))
+async def cb_mb_aif(call: CallbackQuery, state: FSMContext):
+    await state.update_data(mb_fmt=call.data.split(":")[1])
     await state.set_state(AdminStates.waiting_mock_ai_difficulty)
     await call.message.edit_text("📊 Qiyinlik darajasini tanlang:", reply_markup=difficulty_kb("mb_aid"))
     await call.answer()
@@ -872,23 +958,33 @@ async def save_mb_ai_count(message: Message, state: FSMContext):
         return
     data = await state.get_data()
     cat = data["mb_cat"]
-    diff = data["mb_diff"]
-    msg = await message.answer("⏳ Gemini mock savollar tuzmoqda...")
+    fmt = data.get("mb_fmt", "mixed")
+    diff = data.get("mb_diff", "medium")
+
+    async with db_pool.acquire() as conn:
+        spec_rows = await conn.fetch("SELECT extracted_text FROM mock_resources WHERE kind='spec' ORDER BY id DESC LIMIT 3")
+        src_rows = await conn.fetch("SELECT extracted_text FROM mock_resources WHERE kind=$1 ORDER BY id DESC LIMIT 5", cat)
+
+    spec_text = "\n\n".join(r["extracted_text"] for r in spec_rows if r["extracted_text"])
+    src_text = "\n\n".join(r["extracted_text"] for r in src_rows if r["extracted_text"])
+
+    msg = await message.answer("⏳ Spetsifikatsiya va manbalar asosida savollar tuzilmoqda...")
     try:
-        qs = await generate_ai_questions("Mock attestatsiya", f"Kategoriya: {cat}", int(raw), diff)
+        qs = await generate_mock_ai_questions(cat, fmt, diff, int(raw), spec_text, src_text)
     except Exception as e:
         await state.clear()
         await msg.edit_text(f"❌ Xato: `{e}`", parse_mode="Markdown")
         return
+
     async with db_pool.acquire() as conn:
         for q in qs:
             await conn.execute(
-                "INSERT INTO mock_bank (category, source, question_text, option_a, option_b, option_c, option_d, correct_option, is_approved) VALUES ($1,'ai',$2,$3,$4,$5,$6,$7,FALSE)",
-                cat, q["question_text"], q["option_a"], q["option_b"], q["option_c"], q["option_d"], q["correct_option"],
+                "INSERT INTO mock_bank (category, source, format_type, question_text, option_a, option_b, option_c, option_d, correct_option, is_approved) VALUES ($1,'ai',$2,$3,$4,$5,$6,$7,$8,FALSE)",
+                cat, fmt, q["question_text"], q["option_a"], q["option_b"], q["option_c"], q["option_d"], q["correct_option"],
             )
     await state.clear()
     await msg.edit_text(
-        f"✅ {len(qs)} ta AI mock savol **qoralama** holatda qoʻshildi (`{cat}`).\n"
+        f"✅ {len(qs)} ta AI mock savol **qoralama** holatda qoʻshildi (`{cat}`, `{MOCK_FORMAT_LABELS.get(fmt, fmt)}`).\n"
         "📋 Mock savollarni koʻrish orqali tekshirib tasdiqlang.",
         parse_mode="Markdown",
     )
@@ -910,8 +1006,6 @@ async def cb_mb_mc(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.waiting_mock_manual_text)
 async def save_mb_manual(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
     parsed = parse_manual_question(message.text or "")
     if not parsed:
         await message.answer("❗ Format notoʻgʻri.")
@@ -919,11 +1013,11 @@ async def save_mb_manual(message: Message, state: FSMContext):
     cat = (await state.get_data())["mb_cat"]
     async with db_pool.acquire() as conn:
         await conn.execute(
-            "INSERT INTO mock_bank (category, source, question_text, option_a, option_b, option_c, option_d, correct_option, is_approved) VALUES ($1,'manual',$2,$3,$4,$5,$6,$7,TRUE)",
+            "INSERT INTO mock_bank (category, source, format_type, question_text, option_a, option_b, option_c, option_d, correct_option, is_approved) VALUES ($1,'manual','mixed',$2,$3,$4,$5,$6,$7,TRUE)",
             cat, parsed["question_text"], parsed["option_a"], parsed["option_b"], parsed["option_c"], parsed["option_d"], parsed["correct_option"],
         )
     await state.clear()
-    await message.answer("✅ Mock savol bazaga qoʻshildi.", reply_markup=admin_menu())
+    await message.answer("✅ Mock savol qoʻshildi.", reply_markup=admin_menu())
 
 
 @router.callback_query(F.data == "mb_docx_cat")
@@ -936,14 +1030,12 @@ async def cb_mb_docx_cat(call: CallbackQuery):
 async def cb_mb_dc(call: CallbackQuery, state: FSMContext):
     await state.update_data(mb_cat=call.data.split(":")[1])
     await state.set_state(AdminStates.waiting_mock_docx)
-    await call.message.edit_text("📄 Endi `.docx` (Word) faylni yuboring (qoralama sifatida yuklanadi, tekshirib tasdiqlaysiz):")
+    await call.message.edit_text("📄 Endi `.docx` faylni yuboring (qoralama sifatida yuklanadi):")
     await call.answer()
 
 
 @router.message(AdminStates.waiting_mock_docx)
 async def save_mb_docx(message: Message, state: FSMContext, bot: Bot):
-    if not is_admin(message.from_user.id):
-        return
     if not message.document or not (message.document.file_name or "").lower().endswith(".docx"):
         await message.answer("❗ Faqat `.docx` fayl yuklang.")
         return
@@ -960,18 +1052,14 @@ async def save_mb_docx(message: Message, state: FSMContext, bot: Bot):
         async with conn.transaction():
             for q in qs:
                 await conn.execute(
-                    "INSERT INTO mock_bank (category, source, question_text, option_a, option_b, option_c, option_d, correct_option, is_approved) VALUES ($1,'docx',$2,$3,$4,$5,$6,$7,FALSE)",
+                    "INSERT INTO mock_bank (category, source, format_type, question_text, option_a, option_b, option_c, option_d, correct_option, is_approved) VALUES ($1,'docx','mixed',$2,$3,$4,$5,$6,$7,FALSE)",
                     cat, q["question_text"], q["option_a"], q["option_b"], q["option_c"], q["option_d"], q["correct_option"],
                 )
     await state.clear()
-    await msg.edit_text(
-        f"✅ {len(qs)} ta savol **qoralama** holatda mock bazaga yuklandi (`{cat}`).\n"
-        "📋 Mock savollarni koʻrish orqali tekshirib tasdiqlang (xato boʻlsa 🗑 DOCX oʻchirish bilan oʻchiring).",
-        parse_mode="Markdown",
-    )
+    await msg.edit_text(f"✅ {len(qs)} ta savol **qoralama** holatda yuklandi.", parse_mode="Markdown")
 
 
-# ---------------- KITOB & MAVZU ----------------
+# ---------------- KITOB & MAVZU (MAVZULI) ----------------
 
 @router.message(F.text == "📖 Kitob qoʻshish")
 async def admin_add_book_start(message: Message):
@@ -993,14 +1081,11 @@ async def cb_admin_select_dir(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.waiting_book_input)
 async def admin_add_book_save(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
     dir_id = (await state.get_data()).get("direction_id")
     file_id = file_name = None
     if message.document:
         file_name = message.document.file_name or "kitob.pdf"
         if not file_name.lower().endswith(ALLOWED_BOOK_EXTENSIONS):
-            await message.answer("❗ Faqat PDF, DOCX yoki DOC.")
             return
         file_id = message.document.file_id
         title = (message.caption or "").strip() or file_name.rsplit(".", 1)[0]
@@ -1009,12 +1094,9 @@ async def admin_add_book_save(message: Message, state: FSMContext):
         if not title:
             return
     async with db_pool.acquire() as conn:
-        book_id = await conn.fetchval(
-            "INSERT INTO books (direction_id, title, file_id, file_name) VALUES ($1,$2,$3,$4) RETURNING id",
-            dir_id, title, file_id, file_name,
-        )
+        b_id = await conn.fetchval("INSERT INTO books (direction_id, title, file_id, file_name) VALUES ($1,$2,$3,$4) RETURNING id", dir_id, title, file_id, file_name)
     await state.clear()
-    await message.answer(f"✅ Kitob saqlandi: **{title}** (`{book_id}`)", parse_mode="Markdown", reply_markup=admin_menu())
+    await message.answer(f"✅ Kitob saqlandi: **{title}** (`{b_id}`)", parse_mode="Markdown", reply_markup=admin_menu())
 
 
 @router.message(F.text == "📌 Mavzu qoʻshish")
@@ -1037,14 +1119,12 @@ async def cb_admin_select_book(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.waiting_topic_input)
 async def admin_add_topic_save(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
     title = (message.text or "").strip()
     if not title:
         return
-    book_id = (await state.get_data())["book_id"]
+    b_id = (await state.get_data())["book_id"]
     async with db_pool.acquire() as conn:
-        t_id = await conn.fetchval("INSERT INTO topics (book_id, title) VALUES ($1,$2) RETURNING id", book_id, title)
+        t_id = await conn.fetchval("INSERT INTO topics (book_id, title) VALUES ($1,$2) RETURNING id", b_id, title)
     await state.clear()
     await message.answer(f"✅ Mavzu qoʻshildi: **{title}** (`{t_id}`)", parse_mode="Markdown", reply_markup=admin_menu())
 
@@ -1054,15 +1134,9 @@ async def admin_list_books(message: Message):
     if not is_admin(message.from_user.id):
         return
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT b.id, b.title, COALESCE(d.title,'Boshqa') AS dir_title FROM books b LEFT JOIN directions d ON d.id=b.direction_id ORDER BY b.id DESC LIMIT 20"
-        )
+        rows = await conn.fetch("SELECT b.id, b.title, COALESCE(d.title,'Boshqa') AS dir_title FROM books b LEFT JOIN directions d ON d.id=b.direction_id ORDER BY b.id DESC LIMIT 20")
     for r in rows:
-        await message.answer(
-            f"`{r['id']}` | 🧭 {r['dir_title']} | **{r['title']}**",
-            parse_mode="Markdown",
-            reply_markup=book_delete_kb(r["id"]),
-        )
+        await message.answer(f"`{r['id']}` | 🧭 {r['dir_title']} | **{r['title']}**", parse_mode="Markdown", reply_markup=book_delete_kb(r["id"]))
 
 
 @router.callback_query(F.data.startswith("del_book_ask:"))
@@ -1103,13 +1177,7 @@ async def cb_ai_dir(call: CallbackQuery):
     dir_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
         d_row = await conn.fetchrow("SELECT sort_order FROM directions WHERE id=$1", dir_id)
-        books = await conn.fetch(
-            "SELECT id, title FROM books WHERE direction_id=$1 OR ($2 AND direction_id IS NULL) ORDER BY id",
-            dir_id, bool(d_row and d_row["sort_order"] == 99),
-        )
-    if not books:
-        await call.answer("❗ Kitob yoʻq.", show_alert=True)
-        return
+        books = await conn.fetch("SELECT id, title FROM books WHERE direction_id=$1 OR ($2 AND direction_id IS NULL) ORDER BY id", dir_id, bool(d_row and d_row["sort_order"] == 99))
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"📚 {b['title'][:40]}", callback_data=f"ai_book:{b['id']}")] for b in books])
     await call.message.edit_text("📚 Kitobni tanlang:", reply_markup=kb)
     await call.answer()
@@ -1120,9 +1188,6 @@ async def cb_ai_book(call: CallbackQuery):
     book_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
         topics = await conn.fetch("SELECT id, title FROM topics WHERE book_id=$1 ORDER BY id", book_id)
-    if not topics:
-        await call.answer("❗ Mavzu yoʻq.", show_alert=True)
-        return
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"📌 {t['title'][:40]}", callback_data=f"ai_t:{t['id']}")] for t in topics])
     await call.message.edit_text("📌 Mavzuni tanlang:", reply_markup=kb)
     await call.answer()
@@ -1146,18 +1211,12 @@ async def cb_ai_diff(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.waiting_ai_count)
 async def ai_q_generate(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
     raw = (message.text or "").strip()
     if not raw.isdigit() or not (1 <= int(raw) <= 10):
-        await message.answer("❗ 1–10 son kiriting.")
         return
     data = await state.get_data()
     async with db_pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT t.title AS topic_title, COALESCE(b.title,'Psixologiya') AS book_title FROM topics t LEFT JOIN books b ON b.id=t.book_id WHERE t.id=$1",
-            data["topic_id"],
-        )
+        row = await conn.fetchrow("SELECT t.title AS topic_title, COALESCE(b.title,'Psixologiya') AS book_title FROM topics t LEFT JOIN books b ON b.id=t.book_id WHERE t.id=$1", data["topic_id"])
     msg = await message.answer("⏳ Gemini savollar tayyorlamoqda...")
     try:
         qs = await generate_ai_questions(row["book_title"], row["topic_title"], int(raw), data.get("difficulty", "medium"))
@@ -1216,11 +1275,8 @@ async def cb_mq_topic(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.waiting_manual_q_text)
 async def manual_q_save(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
     parsed = parse_manual_question(message.text or "")
     if not parsed:
-        await message.answer("❗ Format notoʻgʻri.")
         return
     t_id = (await state.get_data())["topic_id"]
     async with db_pool.acquire() as conn:
@@ -1239,13 +1295,11 @@ async def list_questions_admin(message: Message):
     if not is_admin(message.from_user.id):
         return
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT q.id, q.question_text, q.option_a, q.option_b, q.option_c, q.option_d, q.correct_option, q.is_approved, COALESCE(t.title,'Mavzusiz') AS topic_title FROM questions q LEFT JOIN topics t ON t.id=q.topic_id ORDER BY q.is_approved ASC, q.id DESC LIMIT 10"
-        )
+        rows = await conn.fetch("SELECT q.id, q.question_text, q.option_a, q.option_b, q.option_c, q.option_d, q.correct_option, q.is_approved, COALESCE(t.title,'Mavzusiz') AS topic_title FROM questions q LEFT JOIN topics t ON t.id=q.topic_id ORDER BY q.is_approved ASC, q.id DESC LIMIT 10")
     for r in rows:
-        status = "✅" if r["is_approved"] else "⏳"
+        st = "✅" if r["is_approved"] else "⏳"
         await message.answer(
-            f"`{r['id']}` {status} 📌 {r['topic_title']}\n**{r['question_text']}**\nA) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\nJavob: **{r['correct_option']}**",
+            f"`{r['id']}` {st} 📌 {r['topic_title']}\n**{r['question_text']}**\nA) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\nJavob: **{r['correct_option']}**",
             parse_mode="Markdown",
             reply_markup=question_manage_kb(r["id"], r["is_approved"]),
         )
@@ -1298,7 +1352,6 @@ async def cb_q_edit_opt(call: CallbackQuery, state: FSMContext):
 async def save_edit_q_options(message: Message, state: FSMContext):
     lines = [re.sub(r"^[ABCD]\s*[\)\.\:]\s*", "", ln.strip(), flags=re.I) for ln in (message.text or "").splitlines() if ln.strip()]
     if len(lines) != 4:
-        await message.answer("❗ 4 qator boʻlsin.")
         return
     q_id = (await state.get_data())["edit_q_id"]
     async with db_pool.acquire() as conn:
@@ -1342,10 +1395,7 @@ async def admin_credit_save(message: Message, state: FSMContext):
     if len(parts) != 2 or not parts[0].isdigit():
         return
     async with db_pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "UPDATE users SET mock_credits=GREATEST(0,mock_credits+$1) WHERE user_id=$2 RETURNING mock_credits",
-            int(parts[1]), int(parts[0]),
-        )
+        row = await conn.fetchrow("UPDATE users SET mock_credits=GREATEST(0,mock_credits+$1) WHERE user_id=$2 RETURNING mock_credits", int(parts[1]), int(parts[0]))
     await state.clear()
     await message.answer(f"✅ Balans: {row['mock_credits'] if row else 0}", reply_markup=admin_menu())
 
@@ -1381,9 +1431,7 @@ async def referral_info(message: Message, bot: Bot):
     link = f"https://t.me/{me.username}?start=ref_{message.from_user.id}"
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow("SELECT referral_count, mock_credits FROM users WHERE user_id=$1", message.from_user.id)
-    await message.answer(
-        f"🔗 {link}\n👥 Referallar: {row['referral_count'] if row else 0}\n🎟 Kredit: {row['mock_credits'] if row else 0}"
-    )
+    await message.answer(f"🔗 {link}\n👥 Referallar: {row['referral_count'] if row else 0}\n🎟 Kredit: {row['mock_credits'] if row else 0}")
 
 
 @router.message(F.text == "📊 Natijalarim")
@@ -1391,9 +1439,7 @@ async def my_stats(message: Message):
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow("SELECT referral_count, mock_credits FROM users WHERE user_id=$1", message.from_user.id)
         seen = await conn.fetchval("SELECT COUNT(*) FROM user_mock_seen_questions WHERE user_id=$1", message.from_user.id)
-    await message.answer(
-        f"👥 Referallar: {row['referral_count'] if row else 0}\n🎟 Kredit: {row['mock_credits'] if row else 0}\n🧠 Yechilgan mock savollar: {seen}"
-    )
+    await message.answer(f"👥 Referallar: {row['referral_count'] if row else 0}\n🎟 Kredit: {row['mock_credits'] if row else 0}\n🧠 Yechilgan mock savollar: {seen}")
 
 
 # ---------------- MAVZULI & MOCK TESTLAR ----------------
@@ -1423,10 +1469,7 @@ async def cb_direction_books(call: CallbackQuery):
     dir_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
         d_row = await conn.fetchrow("SELECT title, sort_order FROM directions WHERE id=$1", dir_id)
-        books = await conn.fetch(
-            "SELECT id, title FROM books WHERE direction_id=$1 OR ($2 AND direction_id IS NULL) ORDER BY id",
-            dir_id, bool(d_row and d_row["sort_order"] == 99),
-        )
+        books = await conn.fetch("SELECT id, title FROM books WHERE direction_id=$1 OR ($2 AND direction_id IS NULL) ORDER BY id", dir_id, bool(d_row and d_row["sort_order"] == 99))
     if not books:
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Yoʻnalishlar", callback_data="back_dirs")]])
         await call.message.edit_text(f"🧭 **{d_row['title']}** — kitob yoʻq.", parse_mode="Markdown", reply_markup=kb)
@@ -1461,7 +1504,6 @@ async def finish_session_and_report(message: Message, user_id: int, sess: dict, 
     total = len(sess["questions"])
     percent = round((score / total) * 100) if total else 0
     answers_log = sess.get("answers", [])
-
     if sess["mode"] == "mock":
         seen_ids = [q["id"] for q in sess["questions"] if q.get("id")]
         async with db_pool.acquire() as conn:
@@ -1469,22 +1511,14 @@ async def finish_session_and_report(message: Message, user_id: int, sess: dict, 
                 if sess.get("session_id"):
                     await conn.execute("UPDATE mock_sessions SET finished_at=NOW(), score=$1, status='finished' WHERE id=$2", score, sess["session_id"])
                 for qid in seen_ids:
-                    await conn.execute(
-                        "INSERT INTO user_mock_seen_questions (user_id, mock_question_id) VALUES ($1,$2) ON CONFLICT DO NOTHING",
-                        user_id, qid,
-                    )
-
+                    await conn.execute("INSERT INTO user_mock_seen_questions (user_id, mock_question_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", user_id, qid)
     active_sessions.pop(user_id, None)
     summary = f"🏁 Test yakunlandi!\n✅ Toʻgʻri javoblar: **{score} / {total}** ({percent}%)"
     await (message.edit_text(summary, parse_mode="Markdown") if edit else message.answer(summary, parse_mode="Markdown"))
-
     if sess["mode"] == "mock" and answers_log:
         lines = ["📋 Javoblar roʻyxati:"]
         for i, item in enumerate(answers_log, 1):
-            lines.append(
-                f"{i}. {'✅' if item['is_correct'] else '❌'} Siz: {item['chosen']}"
-                + ("" if item["is_correct"] else f" | Toʻgʻri: {item['correct']}")
-            )
+            lines.append(f"{i}. {'✅' if item['is_correct'] else '❌'} Siz: {item['chosen']}" + ("" if item["is_correct"] else f" | Toʻgʻri: {item['correct']}"))
         await send_long_text(message, "\n".join(lines))
         wait_msg = await message.answer("🤖 AI xatolarni tahlil qilmoqda...")
         try:
@@ -1521,10 +1555,7 @@ async def cb_start_topic(call: CallbackQuery, bot: Bot):
         return
     t_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT question_text, option_a, option_b, option_c, option_d, correct_option FROM questions WHERE topic_id=$1 AND is_approved=TRUE ORDER BY id",
-            t_id,
-        )
+        rows = await conn.fetch("SELECT question_text, option_a, option_b, option_c, option_d, correct_option FROM questions WHERE topic_id=$1 AND is_approved=TRUE ORDER BY id", t_id)
     if not rows:
         await call.answer("❗ Tasdiqlangan test yoʻq.", show_alert=True)
         return
@@ -1539,53 +1570,23 @@ async def start_mock_test(message: Message, bot: Bot):
     if not await is_subscribed(bot, user_id):
         await send_sub_required(message)
         return
-
     async with db_pool.acquire() as conn:
         async with conn.transaction():
-            updated = await conn.fetchrow(
-                "UPDATE users SET mock_credits=mock_credits-1 WHERE user_id=$1 AND mock_credits>0 RETURNING mock_credits",
-                user_id,
-            )
+            updated = await conn.fetchrow("UPDATE users SET mock_credits=mock_credits-1 WHERE user_id=$1 AND mock_credits>0 RETURNING mock_credits", user_id)
             if not updated:
                 await message.answer(f"🎟 Kredit yetarli emas. Har {REFERRALS_FOR_MOCK_CREDIT} ta referal = +1 kredit.")
                 return
-
-            spec = await conn.fetch(
-                "SELECT id, question_text, option_a, option_b, option_c, option_d, correct_option FROM mock_bank WHERE is_approved=TRUE AND category='specialty' AND id NOT IN (SELECT mock_question_id FROM user_mock_seen_questions WHERE user_id=$1) ORDER BY RANDOM() LIMIT 35",
-                user_id,
-            )
-            std = await conn.fetch(
-                "SELECT id, question_text, option_a, option_b, option_c, option_d, correct_option FROM mock_bank WHERE is_approved=TRUE AND category='standard' AND id NOT IN (SELECT mock_question_id FROM user_mock_seen_questions WHERE user_id=$1) ORDER BY RANDOM() LIMIT 5",
-                user_id,
-            )
-            ped = await conn.fetch(
-                "SELECT id, question_text, option_a, option_b, option_c, option_d, correct_option FROM mock_bank WHERE is_approved=TRUE AND category='pedagogy' AND id NOT IN (SELECT mock_question_id FROM user_mock_seen_questions WHERE user_id=$1) ORDER BY RANDOM() LIMIT 10",
-                user_id,
-            )
+            spec = await conn.fetch("SELECT id, question_text, option_a, option_b, option_c, option_d, correct_option FROM mock_bank WHERE is_approved=TRUE AND category='specialty' AND id NOT IN (SELECT mock_question_id FROM user_mock_seen_questions WHERE user_id=$1) ORDER BY RANDOM() LIMIT 35", user_id)
+            std = await conn.fetch("SELECT id, question_text, option_a, option_b, option_c, option_d, correct_option FROM mock_bank WHERE is_approved=TRUE AND category='standard' AND id NOT IN (SELECT mock_question_id FROM user_mock_seen_questions WHERE user_id=$1) ORDER BY RANDOM() LIMIT 5", user_id)
+            ped = await conn.fetch("SELECT id, question_text, option_a, option_b, option_c, option_d, correct_option FROM mock_bank WHERE is_approved=TRUE AND category='pedagogy' AND id NOT IN (SELECT mock_question_id FROM user_mock_seen_questions WHERE user_id=$1) ORDER BY RANDOM() LIMIT 10", user_id)
             combined = [dict(r) for r in (*spec, *std, *ped)]
             if not combined:
                 await conn.execute("UPDATE users SET mock_credits=mock_credits+1 WHERE user_id=$1", user_id)
                 await message.answer("⏳ Siz uchun tasdiqlangan yangi mock savollar qolmagan. Kredit qaytarildi.")
                 return
-
-            session_id = await conn.fetchval(
-                "INSERT INTO mock_sessions (user_id, total_questions, status) VALUES ($1,$2,'in_progress') RETURNING id",
-                user_id, len(combined),
-            )
-
-    active_sessions[user_id] = {
-        "mode": "mock",
-        "session_id": session_id,
-        "expires_at": datetime.utcnow() + timedelta(minutes=75),
-        "questions": combined,
-        "index": 0,
-        "score": 0,
-        "answers": [],
-    }
-    await message.answer(
-        f"📝 Mock test boshlandi! Yangi savollar: **{len(combined)} ta** | Vaqt: **75 daqiqa** | Qolgan kredit: **{updated['mock_credits']}**",
-        parse_mode="Markdown",
-    )
+            session_id = await conn.fetchval("INSERT INTO mock_sessions (user_id, total_questions, status) VALUES ($1,$2,'in_progress') RETURNING id", user_id, len(combined))
+    active_sessions[user_id] = {"mode": "mock", "session_id": session_id, "expires_at": datetime.utcnow() + timedelta(minutes=75), "questions": combined, "index": 0, "score": 0, "answers": []}
+    await message.answer(f"📝 Mock test boshlandi! Yangi savollar: **{len(combined)} ta** | Vaqt: **75 daqiqa** | Qolgan kredit: **{updated['mock_credits']}**", parse_mode="Markdown")
     await send_question(message, user_id, edit=False)
 
 
