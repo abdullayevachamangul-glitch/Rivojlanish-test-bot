@@ -1,6 +1,9 @@
 import asyncio
+import json
 import logging
+import os
 import random
+import re
 from datetime import datetime, timedelta
 import asyncpg
 from aiogram import Bot, Dispatcher, F, Router
@@ -29,6 +32,9 @@ logging.basicConfig(level=logging.INFO)
 router = Router()
 db_pool: asyncpg.Pool | None = None
 
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+
 ALLOWED_BOOK_EXTENSIONS = (".pdf", ".docx", ".doc")
 DEFAULT_DIRECTIONS = [
     ("Umumiy psixologiya", 1),
@@ -38,7 +44,6 @@ DEFAULT_DIRECTIONS = [
     ("Diagnostika va korreksiya", 5),
 ]
 
-# Oddiy test sessiyalari (mavzuli va mock uchun)
 active_sessions: dict[int, dict] = {}
 
 
@@ -47,6 +52,21 @@ class AdminStates(StatesGroup):
     waiting_topic_input = State()
     waiting_credit_input = State()
     waiting_broadcast = State()
+
+    # Savol qo'shish (qo'lda)
+    waiting_manual_q_topic = State()
+    waiting_manual_q_category = State()
+    waiting_manual_q_text = State()
+
+    # AI savol yaratish
+    waiting_ai_topic = State()
+    waiting_ai_category = State()
+    waiting_ai_count = State()
+
+    # Savolni tahrirlash
+    waiting_edit_q_text = State()
+    waiting_edit_q_options = State()
+    waiting_edit_q_answer = State()
 
 
 def is_admin(user_id: int | None) -> bool:
@@ -170,10 +190,21 @@ def admin_menu() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text="📈 Statistika"), KeyboardButton(text="📖 Kitob qoʻshish")],
             [KeyboardButton(text="📌 Mavzu qoʻshish"), KeyboardButton(text="📚 Kitoblarim")],
-            [KeyboardButton(text="🎟 Kredit berish"), KeyboardButton(text="📢 Eʼlon yuborish")],
-            [KeyboardButton(text="⬅️ Oddiy menyu")],
+            [KeyboardButton(text="🤖 AI savol yaratish"), KeyboardButton(text="✍️ Qoʻlda savol qoʻshish")],
+            [KeyboardButton(text="📝 Savollar bazasi"), KeyboardButton(text="🎟 Kredit berish")],
+            [KeyboardButton(text="📢 Eʼlon yuborish"), KeyboardButton(text="⬅️ Oddiy menyu")],
         ],
         resize_keyboard=True,
+    )
+
+
+def category_kb(prefix: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Mutaxassislik (specialty)", callback_data=f"{prefix}:specialty")],
+            [InlineKeyboardButton(text="Kasbiy standart (standard)", callback_data=f"{prefix}:standard")],
+            [InlineKeyboardButton(text="Pedagogik mahorat (pedagogy)", callback_data=f"{prefix}:pedagogy")],
+        ]
     )
 
 
@@ -196,6 +227,21 @@ def book_confirm_kb(book_id: int) -> InlineKeyboardMarkup:
     )
 
 
+def question_manage_kb(q_id: int, is_approved: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if not is_approved:
+        rows.append([InlineKeyboardButton(text="✅ Tasdiqlash", callback_data=f"q_approve:{q_id}")])
+    rows.append(
+        [
+            InlineKeyboardButton(text="✏️ Matn", callback_data=f"q_edit_txt:{q_id}"),
+            InlineKeyboardButton(text="🔤 Variantlar", callback_data=f"q_edit_opt:{q_id}"),
+            InlineKeyboardButton(text="🎯 Javob", callback_data=f"q_edit_ans:{q_id}"),
+        ]
+    )
+    rows.append([InlineKeyboardButton(text="🗑 Oʻchirish", callback_data=f"q_del:{q_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 async def is_subscribed(bot: Bot, user_id: int) -> bool:
     if is_admin(user_id):
         return True
@@ -211,15 +257,9 @@ async def is_subscribed(bot: Bot, user_id: int) -> bool:
 
 
 async def claim_referral_if_eligible(conn: asyncpg.Connection, user_id: int) -> bool:
-    """Obuna tasdiqlanganda referalni faqat 1 marta hisoblaydi."""
     async with conn.transaction():
         row = await conn.fetchrow(
-            """
-            SELECT referrer_id, referral_claimed
-            FROM users
-            WHERE user_id = $1
-            FOR UPDATE
-            """,
+            "SELECT referrer_id, referral_claimed FROM users WHERE user_id = $1 FOR UPDATE",
             user_id,
         )
         if not row or row["referral_claimed"] or not row["referrer_id"]:
@@ -260,6 +300,102 @@ async def send_sub_required(message: Message):
         reply_markup=sub_keyboard(),
     )
 
+
+def parse_manual_question(raw: str) -> dict | None:
+    """
+    Kutilgan format:
+    Savol matni
+    A) ...
+    B) ...
+    C) ...
+    D) ...
+    Javob: B
+    """
+    lines = [ln.strip() for ln in raw.strip().splitlines() if ln.strip()]
+    if len(lines) < 6:
+        return None
+
+    ans_match = re.search(r"(?:javob|correct|answer)\s*[:\-]?\s*([ABCD])", lines[-1], re.I)
+    if not ans_match:
+        return None
+    correct = ans_match.group(1).upper()
+    opt_lines = lines[-5:-1]
+    q_text = " ".join(lines[:-5]).strip()
+    if not q_text:
+        return None
+
+    opts = {}
+    for letter, line in zip(("A", "B", "C", "D"), opt_lines):
+        cleaned = re.sub(rf"^{letter}\s*[\)\.\:]\s*", "", line, flags=re.I).strip()
+        if not cleaned:
+            return None
+        opts[letter] = cleaned
+
+    return {
+        "question_text": q_text,
+        "option_a": opts["A"],
+        "option_b": opts["B"],
+        "option_c": opts["C"],
+        "option_d": opts["D"],
+        "correct_option": correct,
+    }
+
+
+async def generate_ai_questions(book_title: str, topic_title: str, count: int) -> list[dict]:
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY sozlanmagan.")
+
+    from google import genai
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    prompt = (
+        f"Psixologiya attestatsiyasi uchun o'zbek tilida (lotin) {count} ta ko'p tanlovli test savoli tuz.\n"
+        f"Kitob: {book_title}\n"
+        f"Mavzu: {topic_title}\n"
+        "Qoidalar:\n"
+        "- Har bir savolda 4 ta variant (A, B, C, D) bo'lsin.\n"
+        "- Variantlar uzunligi va mazmuniy murakkabligi bir-biriga yaqin bo'lsin.\n"
+        "- Faqat JSON massiv qaytar: "
+        '[{"question":"...","A":"...","B":"...","C":"...","D":"...","correct":"B"}]'
+    )
+    response = await asyncio.to_thread(
+        client.models.generate_content,
+        model=GEMINI_MODEL,
+        contents=prompt,
+    )
+    raw_text = (response.text or "").strip()
+    raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.I).strip()
+    data = json.loads(raw_text)
+    if not isinstance(data, list):
+        raise ValueError("AI javobi massiv emas.")
+
+    result = []
+    for item in data:
+        correct = str(item.get("correct", "A")).strip().upper()
+        if correct not in ("A", "B", "C", "D"):
+            correct = "A"
+        q_txt = str(item.get("question", "")).strip()
+        a, b, c, d = (
+            str(item.get("A", "")).strip(),
+            str(item.get("B", "")).strip(),
+            str(item.get("C", "")).strip(),
+            str(item.get("D", "")).strip(),
+        )
+        if q_txt and a and b and c and d:
+            result.append(
+                {
+                    "question_text": q_txt,
+                    "option_a": a,
+                    "option_b": b,
+                    "option_c": c,
+                    "option_d": d,
+                    "correct_option": correct,
+                }
+            )
+    return result
+
+
+# ---------------- START & SUBSCRIPTION ----------------
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, bot: Bot, state: FSMContext):
@@ -326,9 +462,7 @@ async def cb_check_sub(call: CallbackQuery, bot: Bot):
             "🏠 Asosiy menyu:", reply_markup=main_menu(call.from_user.id)
         )
     else:
-        await call.answer(
-            "❗ Hali kanal yoki guruhga aʼzo emassiz.", show_alert=True
-        )
+        await call.answer("❗ Hali kanal yoki guruhga aʼzo emassiz.", show_alert=True)
 
 
 # ---------------- ADMIN PANEL ----------------
@@ -349,9 +483,7 @@ async def open_admin(message: Message, state: FSMContext):
 @router.message(F.text == "⬅️ Oddiy menyu")
 async def back_to_main(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer(
-        "🏠 Asosiy menyu:", reply_markup=main_menu(message.from_user.id)
-    )
+    await message.answer("🏠 Asosiy menyu:", reply_markup=main_menu(message.from_user.id))
 
 
 @router.message(F.text == "📈 Statistika")
@@ -364,7 +496,8 @@ async def admin_stats(message: Message):
         credits_sum = await conn.fetchval("SELECT COALESCE(SUM(mock_credits), 0) FROM users")
         books_cnt = await conn.fetchval("SELECT COUNT(*) FROM books")
         topics_cnt = await conn.fetchval("SELECT COUNT(*) FROM topics")
-        questions_cnt = await conn.fetchval("SELECT COUNT(*) FROM questions")
+        q_total = await conn.fetchval("SELECT COUNT(*) FROM questions")
+        q_approved = await conn.fetchval("SELECT COUNT(*) FROM questions WHERE is_approved = TRUE")
 
     await message.answer(
         "📈 **Bot statistikasi**\n\n"
@@ -373,13 +506,13 @@ async def admin_stats(message: Message):
         f"🎟 Jami mock kreditlar: {credits_sum} ta\n"
         f"📚 Kitoblar: {books_cnt} ta\n"
         f"📌 Mavzular: {topics_cnt} ta\n"
-        f"❓ Savollar: {questions_cnt} ta",
+        f"❓ Savollar: {q_total} ta (tasdiqlangan: {q_approved} ta)",
         parse_mode="Markdown",
     )
 
 
 @router.message(F.text == "📖 Kitob qoʻshish")
-async def admin_add_book_start(message: Message, state: FSMContext):
+async def admin_add_book_start(message: Message):
     if not is_admin(message.from_user.id):
         return
     async with db_pool.acquire() as conn:
@@ -390,11 +523,7 @@ async def admin_add_book_start(message: Message, state: FSMContext):
             for d in dirs
         ]
     )
-    await message.answer(
-        "🧭 Kitob qaysi **yoʻnalishga** tegishli? Tanlang:",
-        parse_mode="Markdown",
-        reply_markup=kb,
-    )
+    await message.answer("🧭 Kitob qaysi **yoʻnalishga** tegishli?", parse_mode="Markdown", reply_markup=kb)
 
 
 @router.callback_query(F.data.startswith("adm_dir:"))
@@ -405,9 +534,7 @@ async def cb_admin_select_dir(call: CallbackQuery, state: FSMContext):
     await state.update_data(direction_id=dir_id)
     await state.set_state(AdminStates.waiting_book_input)
     await call.message.edit_text(
-        "📖 Kitob faylini (**PDF, DOCX yoki DOC**) yuboring (xohlasangiz izohida nomini yozing) yoki shunchaki kitob nomini yuboring.\n"
-        "Bekor qilish uchun /start bosing.",
-        parse_mode="Markdown",
+        "📖 Kitob faylini (**PDF, DOCX yoki DOC**) yuboring yoki kitob nomini yozing."
     )
     await call.answer()
 
@@ -416,53 +543,43 @@ async def cb_admin_select_dir(call: CallbackQuery, state: FSMContext):
 async def admin_add_book_save(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
-
     data = await state.get_data()
     direction_id = data.get("direction_id")
 
     file_id = None
     file_name = None
-    title = None
-
     if message.document:
         doc = message.document
         file_name = doc.file_name or "kitob.pdf"
         if not file_name.lower().endswith(ALLOWED_BOOK_EXTENSIONS):
-            await message.answer("❗ Faqat PDF, DOCX yoki DOC formatdagi fayl yuklang.")
+            await message.answer("❗ Faqat PDF, DOCX yoki DOC fayl yuklang.")
             return
         file_id = doc.file_id
-        caption = (message.caption or "").strip()
-        title = caption if caption else file_name.rsplit(".", 1)[0]
+        title = (message.caption or "").strip() or file_name.rsplit(".", 1)[0]
     else:
-        text = (message.text or "").strip()
-        if not text:
-            await message.answer("❗ Kitob nomini yozing yoki PDF/DOCX/DOC fayl yuboring.")
+        title = (message.text or "").strip()
+        if not title:
+            await message.answer("❗ Kitob nomini yozing yoki fayl yuboring.")
             return
-        title = text
 
     async with db_pool.acquire() as conn:
         book_id = await conn.fetchval(
-            """
-            INSERT INTO books (direction_id, title, file_id, file_name)
-            VALUES ($1, $2, $3, $4)
-            RETURNING id
-            """,
+            "INSERT INTO books (direction_id, title, file_id, file_name) VALUES ($1, $2, $3, $4) RETURNING id",
             direction_id,
             title,
             file_id,
             file_name,
         )
     await state.clear()
-    status_line = f"📎 Fayl: `{file_name}`" if file_id else "ℹ️ Faqat nom saqlandi (fayl biriktirilmagan)."
     await message.answer(
-        f"✅ Kitob saqlandi: **{title}** (ID: `{book_id}`)\n{status_line}",
+        f"✅ Kitob saqlandi: **{title}** (ID: `{book_id}`)",
         parse_mode="Markdown",
         reply_markup=admin_menu(),
     )
 
 
 @router.message(F.text == "📌 Mavzu qoʻshish")
-async def admin_add_topic_start(message: Message, state: FSMContext):
+async def admin_add_topic_start(message: Message):
     if not is_admin(message.from_user.id):
         return
     async with db_pool.acquire() as conn:
@@ -498,8 +615,7 @@ async def admin_add_topic_save(message: Message, state: FSMContext):
     if not title:
         await message.answer("❗ Mavzu nomi boʻsh boʻlmasin.")
         return
-    data = await state.get_data()
-    book_id = data.get("book_id")
+    book_id = (await state.get_data()).get("book_id")
     async with db_pool.acquire() as conn:
         topic_id = await conn.fetchval(
             "INSERT INTO topics (book_id, title) VALUES ($1, $2) RETURNING id",
@@ -519,16 +635,12 @@ async def admin_list_books(message: Message):
     if not is_admin(message.from_user.id):
         return
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT id, title, file_name FROM books ORDER BY id DESC LIMIT 20"
-        )
+        rows = await conn.fetch("SELECT id, title, file_name FROM books ORDER BY id DESC LIMIT 20")
     if not rows:
-        await message.answer("📚 Hozircha bazada kitob yoʻq.", reply_markup=admin_menu())
+        await message.answer("📚 Hozircha kitob yoʻq.", reply_markup=admin_menu())
         return
-
-    await message.answer("📚 **Bazadagi kitoblar (oxirgi 20 ta):**", parse_mode="Markdown")
     for r in rows:
-        f_info = f" — `{r['file_name']}`" if r["file_name"] else " — *(faylsiz)*"
+        f_info = f" — `{r['file_name']}`" if r["file_name"] else ""
         await message.answer(
             f"ID: `{r['id']}` | **{r['title']}**{f_info}",
             parse_mode="Markdown",
@@ -560,26 +672,341 @@ async def cb_del_book_yes(call: CallbackQuery):
         return
     book_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
-        deleted = await conn.fetchval(
-            "DELETE FROM books WHERE id = $1 RETURNING title", book_id
-        )
-    if deleted:
-        await call.message.edit_text(f"🗑 Oʻchirildi: **{deleted}** (ID: `{book_id}`)", parse_mode="Markdown")
-    else:
-        await call.message.edit_text("❗ Kitob allaqachon oʻchirilgan.")
+        deleted = await conn.fetchval("DELETE FROM books WHERE id = $1 RETURNING title", book_id)
+    await call.message.edit_text(
+        f"🗑 Oʻchirildi: **{deleted}**" if deleted else "❗ Topilmadi.",
+        parse_mode="Markdown",
+    )
     await call.answer()
 
+
+# ---------------- AI SAVOL YARATISH ----------------
+
+@router.message(F.text == "🤖 AI savol yaratish")
+async def ai_q_start(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        topics = await conn.fetch(
+            """
+            SELECT t.id, t.title, b.title AS book_title
+            FROM topics t
+            LEFT JOIN books b ON b.id = t.book_id
+            ORDER BY t.id DESC LIMIT 20
+            """
+        )
+    if not topics:
+        await message.answer("❗ Avval mavzu qoʻshing.", reply_markup=admin_menu())
+        return
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"{t['id']}. {t['title'][:35]}", callback_data=f"ai_t:{t['id']}")]
+            for t in topics
+        ]
+    )
+    await message.answer("🤖 AI qaysi mavzu boʻyicha savol tuzsin?", reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("ai_t:"))
+async def cb_ai_topic(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    topic_id = int(call.data.split(":")[1])
+    await state.update_data(topic_id=topic_id)
+    await state.set_state(AdminStates.waiting_ai_category)
+    await call.message.edit_text("📂 Kategoriyani tanlang:", reply_markup=category_kb("ai_cat"))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("ai_cat:"))
+async def cb_ai_cat(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    cat = call.data.split(":")[1]
+    await state.update_data(category=cat)
+    await state.set_state(AdminStates.waiting_ai_count)
+    await call.message.edit_text("🔢 Nechta savol yaratilsin? (1 dan 10 gacha son yozing)")
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_ai_count)
+async def ai_q_generate(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or not (1 <= int(raw) <= 10):
+        await message.answer("❗ 1 dan 10 gacha butun son kiriting.")
+        return
+    count = int(raw)
+    data = await state.get_data()
+    topic_id = data["topic_id"]
+    category = data["category"]
+
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT t.title AS topic_title, COALESCE(b.title, 'Psixologiya') AS book_title
+            FROM topics t
+            LEFT JOIN books b ON b.id = t.book_id
+            WHERE t.id = $1
+            """,
+            topic_id,
+        )
+
+    msg = await message.answer("⏳ Gemini savollar tayyorlamoqda...")
+    try:
+        qs = await generate_ai_questions(row["book_title"], row["topic_title"], count)
+    except Exception as e:
+        await state.clear()
+        await msg.edit_text(f"❌ AI xatosi: `{e}`", parse_mode="Markdown")
+        return
+
+    inserted = 0
+    async with db_pool.acquire() as conn:
+        for q in qs:
+            await conn.execute(
+                """
+                INSERT INTO questions
+                    (topic_id, category, question_text, option_a, option_b, option_c, option_d, correct_option, is_approved)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE)
+                """,
+                topic_id,
+                category,
+                q["question_text"],
+                q["option_a"],
+                q["option_b"],
+                q["option_c"],
+                q["option_d"],
+                q["correct_option"],
+            )
+            inserted += 1
+
+    await state.clear()
+    await msg.edit_text(
+        f"✅ {inserted} ta savol qoralama (tasdiqlanmagan) holatda saqlandi.\n"
+        "Ularni **📝 Savollar bazasi** dan tekshirib tasdiqlang."
+    )
+
+
+# ---------------- QO'LDA SAVOL QO'SHISH ----------------
+
+@router.message(F.text == "✍️ Qoʻlda savol qoʻshish")
+async def manual_q_start(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        topics = await conn.fetch("SELECT id, title FROM topics ORDER BY id DESC LIMIT 20")
+    if not topics:
+        await message.answer("❗ Avval mavzu qoʻshing.", reply_markup=admin_menu())
+        return
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"{t['id']}. {t['title'][:35]}", callback_data=f"mq_t:{t['id']}")]
+            for t in topics
+        ]
+    )
+    await message.answer("📌 Savol qaysi mavzuga qoʻshilsin?", reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("mq_t:"))
+async def cb_mq_topic(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await state.update_data(topic_id=int(call.data.split(":")[1]))
+    await state.set_state(AdminStates.waiting_manual_q_category)
+    await call.message.edit_text("📂 Kategoriyani tanlang:", reply_markup=category_kb("mq_cat"))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("mq_cat:"))
+async def cb_mq_cat(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await state.update_data(category=call.data.split(":")[1])
+    await state.set_state(AdminStates.waiting_manual_q_text)
+    await call.message.edit_text(
+        "✍️ Savolni quyidagi formatda yuboring:\n\n"
+        "Savol matni shu yerda\n"
+        "A) 1-variant\n"
+        "B) 2-variant\n"
+        "C) 3-variant\n"
+        "D) 4-variant\n"
+        "Javob: B"
+    )
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_manual_q_text)
+async def manual_q_save(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    parsed = parse_manual_question(message.text or "")
+    if not parsed:
+        await message.answer(
+            "❗ Format notoʻgʻri. Savol, A/B/C/D variantlar va oxirida `Javob: A` boʻlsin.",
+            parse_mode="Markdown",
+        )
+        return
+    data = await state.get_data()
+    async with db_pool.acquire() as conn:
+        q_id = await conn.fetchval(
+            """
+            INSERT INTO questions
+                (topic_id, category, question_text, option_a, option_b, option_c, option_d, correct_option, is_approved)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE)
+            RETURNING id
+            """,
+            data["topic_id"],
+            data["category"],
+            parsed["question_text"],
+            parsed["option_a"],
+            parsed["option_b"],
+            parsed["option_c"],
+            parsed["option_d"],
+            parsed["correct_option"],
+        )
+    await state.clear()
+    await message.answer(f"✅ Savol qoʻshildi va tasdiqlandi (ID: `{q_id}`).", parse_mode="Markdown", reply_markup=admin_menu())
+
+
+# ---------------- SAVOLLAR BAZASI (TASDIQLASH / TAHRIRLASH / O'CHIRISH) ----------------
+
+@router.message(F.text == "📝 Savollar bazasi")
+async def list_questions_admin(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, category, question_text, option_a, option_b, option_c, option_d, correct_option, is_approved
+            FROM questions
+            ORDER BY is_approved ASC, id DESC
+            LIMIT 10
+            """
+        )
+    if not rows:
+        await message.answer("📭 Savollar bazasi boʻsh.", reply_markup=admin_menu())
+        return
+    for r in rows:
+        status = "✅ Tasdiqlangan" if r["is_approved"] else "⏳ Qoralama"
+        text = (
+            f"ID: `{r['id']}` | {status} | `{r['category']}`\n"
+            f"**{r['question_text']}**\n"
+            f"A) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\n"
+            f"Javob: **{r['correct_option']}**"
+        )
+        await message.answer(text, parse_mode="Markdown", reply_markup=question_manage_kb(r["id"], r["is_approved"]))
+
+
+@router.callback_query(F.data.startswith("q_approve:"))
+async def cb_q_approve(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    q_id = int(call.data.split(":")[1])
+    async with db_pool.acquire() as conn:
+        await conn.execute("UPDATE questions SET is_approved = TRUE WHERE id = $1", q_id)
+    await call.answer("✅ Tasdiqlandi!")
+    await call.message.edit_reply_markup(reply_markup=question_manage_kb(q_id, True))
+
+
+@router.callback_query(F.data.startswith("q_del:"))
+async def cb_q_del(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    q_id = int(call.data.split(":")[1])
+    async with db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM questions WHERE id = $1", q_id)
+    await call.answer("🗑 Oʻchirildi")
+    await call.message.edit_text(f"🗑 Savol ID `{q_id}` oʻchirildi.", parse_mode="Markdown")
+
+
+@router.callback_query(F.data.startswith("q_edit_txt:"))
+async def cb_q_edit_txt(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await state.update_data(edit_q_id=int(call.data.split(":")[1]))
+    await state.set_state(AdminStates.waiting_edit_q_text)
+    await call.message.answer("✏️ Yangi savol matnini yuboring:")
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_edit_q_text)
+async def save_edit_q_text(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    txt = (message.text or "").strip()
+    if not txt:
+        await message.answer("❗ Matn boʻsh boʻlmasin.")
+        return
+    q_id = (await state.get_data())["edit_q_id"]
+    async with db_pool.acquire() as conn:
+        await conn.execute("UPDATE questions SET question_text = $1 WHERE id = $2", txt, q_id)
+    await state.clear()
+    await message.answer(f"✅ Savol `{q_id}` matni yangilandi.", parse_mode="Markdown", reply_markup=admin_menu())
+
+
+@router.callback_query(F.data.startswith("q_edit_opt:"))
+async def cb_q_edit_opt(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await state.update_data(edit_q_id=int(call.data.split(":")[1]))
+    await state.set_state(AdminStates.waiting_edit_q_options)
+    await call.message.answer("🔤 4 ta variantni 4 qatorda yuboring (A, B, C, D):")
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_edit_q_options)
+async def save_edit_q_options(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    lines = [ln.strip() for ln in (message.text or "").splitlines() if ln.strip()]
+    if len(lines) != 4:
+        await message.answer("❗ Aynan 4 qator variant yuboring.")
+        return
+    cleaned = [re.sub(r"^[ABCD]\s*[\)\.\:]\s*", "", ln, flags=re.I).strip() for ln in lines]
+    q_id = (await state.get_data())["edit_q_id"]
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE questions SET option_a=$1, option_b=$2, option_c=$3, option_d=$4 WHERE id=$5",
+            cleaned[0], cleaned[1], cleaned[2], cleaned[3], q_id,
+        )
+    await state.clear()
+    await message.answer(f"✅ Variantlar `{q_id}` yangilandi.", parse_mode="Markdown", reply_markup=admin_menu())
+
+
+@router.callback_query(F.data.startswith("q_edit_ans:"))
+async def cb_q_edit_ans(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await state.update_data(edit_q_id=int(call.data.split(":")[1]))
+    await state.set_state(AdminStates.waiting_edit_q_answer)
+    await call.message.answer("🎯 Toʻgʻri javob harfini yuboring (A, B, C yoki D):")
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_edit_q_answer)
+async def save_edit_q_answer(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    ans = (message.text or "").strip().upper()
+    if ans not in ("A", "B", "C", "D"):
+        await message.answer("❗ Faqat A, B, C yoki D kiriting.")
+        return
+    q_id = (await state.get_data())["edit_q_id"]
+    async with db_pool.acquire() as conn:
+        await conn.execute("UPDATE questions SET correct_option = $1 WHERE id = $2", ans, q_id)
+    await state.clear()
+    await message.answer(f"✅ Javob `{q_id}` -> **{ans}** ga oʻzgartirildi.", parse_mode="Markdown", reply_markup=admin_menu())
+
+
+# ---------------- KREDIT & E'LON ----------------
 
 @router.message(F.text == "🎟 Kredit berish")
 async def admin_credit_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
     await state.set_state(AdminStates.waiting_credit_input)
-    await message.answer(
-        "🎟 Foydalanuvchi ID va kredit sonini boʻsh joy bilan yuboring.\n"
-        "Masalan: `812148481 2`",
-        parse_mode="Markdown",
-    )
+    await message.answer("🎟 `user_id kredit_soni` kiriting (masalan: `812148481 2`).", parse_mode="Markdown")
 
 
 @router.message(AdminStates.waiting_credit_input)
@@ -588,33 +1015,17 @@ async def admin_credit_save(message: Message, state: FSMContext):
         return
     parts = (message.text or "").strip().split()
     if len(parts) != 2 or not parts[0].isdigit():
-        await message.answer("❗ Format notoʻgʻri. Masalan: `812148481 2`", parse_mode="Markdown")
+        await message.answer("❗ Format: `812148481 2`", parse_mode="Markdown")
         return
-
-    target_id = int(parts[0])
-    try:
-        delta = int(parts[1])
-    except ValueError:
-        await message.answer("❗ Kredit soni butun son boʻlsin.")
-        return
-
+    target_id, delta = int(parts[0]), int(parts[1])
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow(
-            """
-            UPDATE users
-            SET mock_credits = GREATEST(0, mock_credits + $1)
-            WHERE user_id = $2
-            RETURNING mock_credits
-            """,
-            delta,
-            target_id,
+            "UPDATE users SET mock_credits = GREATEST(0, mock_credits + $1) WHERE user_id = $2 RETURNING mock_credits",
+            delta, target_id,
         )
     await state.clear()
-    if not row:
-        await message.answer("❗ Bunday `user_id` bazada topilmadi.", parse_mode="Markdown", reply_markup=admin_menu())
-        return
     await message.answer(
-        f"✅ `{target_id}` foydalanuvchining krediti yangilandi. Joriy balans: **{row['mock_credits']} ta**",
+        f"✅ Balans: **{row['mock_credits']} ta**" if row else "❗ Foydalanuvchi topilmadi.",
         parse_mode="Markdown",
         reply_markup=admin_menu(),
     )
@@ -625,7 +1036,7 @@ async def admin_broadcast_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
     await state.set_state(AdminStates.waiting_broadcast)
-    await message.answer("📢 Barcha foydalanuvchilarga yuboriladigan eʼlon matnini kiriting.")
+    await message.answer("📢 Eʼlon matnini kiriting.")
 
 
 @router.message(AdminStates.waiting_broadcast)
@@ -634,16 +1045,10 @@ async def admin_broadcast_send(message: Message, state: FSMContext, bot: Bot):
         return
     text = (message.text or "").strip()
     if not text:
-        await message.answer("❗ Xabar matni boʻsh boʻlmasin.")
         return
-
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT user_id FROM users WHERE COALESCE(is_blocked, FALSE) = FALSE"
-        )
-
-    sent = 0
-    failed = 0
+        rows = await conn.fetch("SELECT user_id FROM users WHERE COALESCE(is_blocked, FALSE) = FALSE")
+    sent = failed = 0
     for r in rows:
         try:
             await bot.send_message(r["user_id"], text)
@@ -651,12 +1056,8 @@ async def admin_broadcast_send(message: Message, state: FSMContext, bot: Bot):
             await asyncio.sleep(0.05)
         except Exception:
             failed += 1
-
     await state.clear()
-    await message.answer(
-        f"📢 Eʼlon yakunlandi.\n✅ Yetkazildi: {sent} ta\n⚠️ Xato/blok: {failed} ta",
-        reply_markup=admin_menu(),
-    )
+    await message.answer(f"📢 Yetkazildi: {sent} ta, xato: {failed} ta", reply_markup=admin_menu())
 
 
 # ---------------- USER ACTIONS ----------------
@@ -666,58 +1067,45 @@ async def referral_info(message: Message, bot: Bot):
     me = await bot.get_me()
     link = f"https://t.me/{me.username}?start=ref_{message.from_user.id}"
     async with db_pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT referral_count, mock_credits FROM users WHERE user_id = $1",
-            message.from_user.id,
-        )
+        row = await conn.fetchrow("SELECT referral_count, mock_credits FROM users WHERE user_id = $1", message.from_user.id)
     count = row["referral_count"] if row else 0
     credits = row["mock_credits"] if row else 0
     await message.answer(
-        f"🔗 Sizning taklif havolangiz:\n{link}\n\n"
-        f"👥 Tasdiqlangan hamkasblar: {count} ta\n"
-        f"🎟 Mock test kreditlari: {credits} ta\n"
-        f"ℹ️ Har {REFERRALS_FOR_MOCK_CREDIT} ta tasdiqlangan hamkasb = +1 mock test\n"
-        f"📌 Eslatma: referal faqat kanal va guruhga aʼzo boʻlgach hisoblanadi.",
+        f"🔗 Taklif havolasi:\n{link}\n\n"
+        f"👥 Tasdiqlangan referallar: {count} ta\n"
+        f"🎟 Mock kreditlar: {credits} ta\n"
+        f"ℹ️ Har {REFERRALS_FOR_MOCK_CREDIT} ta tasdiqlangan hamkasb = +1 mock test"
     )
 
 
 @router.message(F.text == "📊 Natijalarim")
 async def my_stats(message: Message):
     async with db_pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT referral_count, mock_credits FROM users WHERE user_id = $1",
-            message.from_user.id,
-        )
-        finished_mocks = await conn.fetchval(
+        row = await conn.fetchrow("SELECT referral_count, mock_credits FROM users WHERE user_id = $1", message.from_user.id)
+        finished = await conn.fetchval(
             "SELECT COUNT(*) FROM mock_sessions WHERE user_id = $1 AND status = 'finished'",
             message.from_user.id,
         )
-    count = row["referral_count"] if row else 0
-    credits = row["mock_credits"] if row else 0
     await message.answer(
-        f"👥 Tasdiqlangan referallar: {count} ta\n"
-        f"🎟 Mock kreditlar: {credits} ta\n"
-        f"📝 Yakunlangan mock testlar: {finished_mocks} ta"
+        f"👥 Referallar: {row['referral_count'] if row else 0} ta\n"
+        f"🎟 Mock kreditlar: {row['mock_credits'] if row else 0} ta\n"
+        f"📝 Yakunlangan mock testlar: {finished} ta"
     )
 
 
-# ---------------- MAVZULI TESTLAR (YO'NALISH -> KITOB -> MAVZU) ----------------
+# ---------------- MAVZULI & MOCK TESTLAR ----------------
 
 @router.message(F.text == "📚 Mavzuli testlar")
 async def topic_directions(message: Message, bot: Bot):
     if not await is_subscribed(bot, message.from_user.id):
         await send_sub_required(message)
         return
-
     async with db_pool.acquire() as conn:
         dirs = await conn.fetch("SELECT id, title FROM directions ORDER BY sort_order, id")
     kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=f"🧭 {d['title']}", callback_data=f"dir:{d['id']}")]
-            for d in dirs
-        ]
+        inline_keyboard=[[InlineKeyboardButton(text=f"🧭 {d['title']}", callback_data=f"dir:{d['id']}")] for d in dirs]
     )
-    await message.answer("🧭 Psixologiya yoʻnalishini tanlang:", reply_markup=kb)
+    await message.answer("🧭 Yoʻnalishni tanlang:", reply_markup=kb)
 
 
 @router.callback_query(F.data == "back_dirs")
@@ -725,12 +1113,9 @@ async def cb_back_dirs(call: CallbackQuery):
     async with db_pool.acquire() as conn:
         dirs = await conn.fetch("SELECT id, title FROM directions ORDER BY sort_order, id")
     kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=f"🧭 {d['title']}", callback_data=f"dir:{d['id']}")]
-            for d in dirs
-        ]
+        inline_keyboard=[[InlineKeyboardButton(text=f"🧭 {d['title']}", callback_data=f"dir:{d['id']}")] for d in dirs]
     )
-    await call.message.edit_text("🧭 Psixologiya yoʻnalishini tanlang:", reply_markup=kb)
+    await call.message.edit_text("🧭 Yoʻnalishni tanlang:", reply_markup=kb)
     await call.answer()
 
 
@@ -739,31 +1124,15 @@ async def cb_direction_books(call: CallbackQuery):
     dir_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
         d_title = await conn.fetchval("SELECT title FROM directions WHERE id = $1", dir_id)
-        books = await conn.fetch(
-            "SELECT id, title FROM books WHERE direction_id = $1 ORDER BY id", dir_id
-        )
+        books = await conn.fetch("SELECT id, title FROM books WHERE direction_id = $1 ORDER BY id", dir_id)
     if not books:
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="⬅️ Yoʻnalishlar", callback_data="back_dirs")]]
-        )
-        await call.message.edit_text(
-            f"🧭 **{d_title}** yoʻnalishida hali kitob yoʻq.",
-            parse_mode="Markdown",
-            reply_markup=kb,
-        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Yoʻnalishlar", callback_data="back_dirs")]])
+        await call.message.edit_text(f"🧭 **{d_title}** yoʻnalishida hali kitob yoʻq.", parse_mode="Markdown", reply_markup=kb)
         await call.answer()
         return
-
-    rows = [
-        [InlineKeyboardButton(text=f"📚 {b['title']}", callback_data=f"book:{b['id']}:{dir_id}")]
-        for b in books
-    ]
+    rows = [[InlineKeyboardButton(text=f"📚 {b['title']}", callback_data=f"book:{b['id']}:{dir_id}")] for b in books]
     rows.append([InlineKeyboardButton(text="⬅️ Yoʻnalishlar", callback_data="back_dirs")])
-    await call.message.edit_text(
-        f"🧭 **{d_title}** — kitobni tanlang:",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-    )
+    await call.message.edit_text(f"🧭 **{d_title}** — kitobni tanlang:", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
 
 
@@ -773,31 +1142,15 @@ async def cb_book_topics(call: CallbackQuery):
     book_id, dir_id = int(book_id_s), int(dir_id_s)
     async with db_pool.acquire() as conn:
         b_title = await conn.fetchval("SELECT title FROM books WHERE id = $1", book_id)
-        topics = await conn.fetch(
-            "SELECT id, title FROM topics WHERE book_id = $1 ORDER BY id", book_id
-        )
+        topics = await conn.fetch("SELECT id, title FROM topics WHERE book_id = $1 ORDER BY id", book_id)
     if not topics:
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="⬅️ Kitoblar", callback_data=f"dir:{dir_id}")]]
-        )
-        await call.message.edit_text(
-            f"📚 **{b_title}** kitobida hali mavzu yoʻq.",
-            parse_mode="Markdown",
-            reply_markup=kb,
-        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Kitoblar", callback_data=f"dir:{dir_id}")]])
+        await call.message.edit_text(f"📚 **{b_title}** kitobida hali mavzu yoʻq.", parse_mode="Markdown", reply_markup=kb)
         await call.answer()
         return
-
-    rows = [
-        [InlineKeyboardButton(text=f"📌 {t['title']}", callback_data=f"start_topic:{t['id']}")]
-        for t in topics
-    ]
+    rows = [[InlineKeyboardButton(text=f"📌 {t['title']}", callback_data=f"start_topic:{t['id']}")] for t in topics]
     rows.append([InlineKeyboardButton(text="⬅️ Kitoblar", callback_data=f"dir:{dir_id}")])
-    await call.message.edit_text(
-        f"📚 **{b_title}** — mavzuni tanlang:",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-    )
+    await call.message.edit_text(f"📚 **{b_title}** — mavzuni tanlang:", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
 
 
@@ -810,49 +1163,31 @@ async def send_question(message: Message, user_id: int, edit: bool = False):
     if idx >= len(qs):
         score = sess["score"]
         total = len(qs)
-        mode = sess["mode"]
-        if mode == "mock" and sess.get("session_id"):
+        if sess["mode"] == "mock" and sess.get("session_id"):
             async with db_pool.acquire() as conn:
                 await conn.execute(
-                    """
-                    UPDATE mock_sessions
-                    SET finished_at = NOW(), score = $1, status = 'finished'
-                    WHERE id = $2
-                    """,
-                    score,
-                    sess["session_id"],
+                    "UPDATE mock_sessions SET finished_at = NOW(), score = $1, status = 'finished' WHERE id = $2",
+                    score, sess["session_id"],
                 )
         active_sessions.pop(user_id, None)
         text = f"🏁 Test yakunlandi!\n✅ Toʻgʻri javoblar: **{score} / {total}**"
-        if edit:
-            await message.edit_text(text, parse_mode="Markdown")
-        else:
-            await message.answer(text, parse_mode="Markdown")
+        await (message.edit_text(text, parse_mode="Markdown") if edit else message.answer(text, parse_mode="Markdown"))
         return
 
     q = qs[idx]
     text = (
-        f"❓ Savol {idx + 1} / {len(qs)}\n\n"
-        f"{q['question_text']}\n\n"
-        f"A) {q['option_a']}\n"
-        f"B) {q['option_b']}\n"
-        f"C) {q['option_c']}\n"
-        f"D) {q['option_d']}"
+        f"❓ Savol {idx + 1} / {len(qs)}\n\n{q['question_text']}\n\n"
+        f"A) {q['option_a']}\nB) {q['option_b']}\nC) {q['option_c']}\nD) {q['option_d']}"
     )
     kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="A", callback_data=f"ans:{idx}:A"),
-                InlineKeyboardButton(text="B", callback_data=f"ans:{idx}:B"),
-                InlineKeyboardButton(text="C", callback_data=f"ans:{idx}:C"),
-                InlineKeyboardButton(text="D", callback_data=f"ans:{idx}:D"),
-            ]
-        ]
+        inline_keyboard=[[
+            InlineKeyboardButton(text="A", callback_data=f"ans:{idx}:A"),
+            InlineKeyboardButton(text="B", callback_data=f"ans:{idx}:B"),
+            InlineKeyboardButton(text="C", callback_data=f"ans:{idx}:C"),
+            InlineKeyboardButton(text="D", callback_data=f"ans:{idx}:D"),
+        ]]
     )
-    if edit:
-        await message.edit_text(text, reply_markup=kb)
-    else:
-        await message.answer(text, reply_markup=kb)
+    await (message.edit_text(text, reply_markup=kb) if edit else message.answer(text, reply_markup=kb))
 
 
 @router.callback_query(F.data.startswith("start_topic:"))
@@ -863,29 +1198,16 @@ async def cb_start_topic(call: CallbackQuery, bot: Bot):
     topic_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
-            """
-            SELECT id, question_text, option_a, option_b, option_c, option_d, correct_option
-            FROM questions
-            WHERE topic_id = $1 AND is_approved = TRUE
-            ORDER BY id
-            """,
+            "SELECT question_text, option_a, option_b, option_c, option_d, correct_option FROM questions WHERE topic_id = $1 AND is_approved = TRUE ORDER BY id",
             topic_id,
         )
     if not rows:
-        await call.answer("❗ Bu mavzuda hali tasdiqlangan test yoʻq.", show_alert=True)
+        await call.answer("❗ Bu mavzuda tasdiqlangan test yoʻq.", show_alert=True)
         return
-
-    active_sessions[call.from_user.id] = {
-        "mode": "topic",
-        "questions": [dict(r) for r in rows],
-        "index": 0,
-        "score": 0,
-    }
+    active_sessions[call.from_user.id] = {"mode": "topic", "questions": [dict(r) for r in rows], "index": 0, "score": 0}
     await call.answer()
     await send_question(call.message, call.from_user.id, edit=True)
 
-
-# ---------------- MOCK TEST (50/75, 35/5/10, 1 KREDIT = 1 MOCK) ----------------
 
 @router.message(F.text == "📝 Mock test (50/75)")
 async def start_mock_test(message: Message, bot: Bot):
@@ -897,51 +1219,26 @@ async def start_mock_test(message: Message, bot: Bot):
     async with db_pool.acquire() as conn:
         async with conn.transaction():
             updated = await conn.fetchrow(
-                """
-                UPDATE users
-                SET mock_credits = mock_credits - 1
-                WHERE user_id = $1 AND mock_credits > 0
-                RETURNING mock_credits
-                """,
+                "UPDATE users SET mock_credits = mock_credits - 1 WHERE user_id = $1 AND mock_credits > 0 RETURNING mock_credits",
                 user_id,
             )
             if not updated:
                 await message.answer(
-                    "🎟 Mock test (50/75) uchun kreditingiz yetarli emas.\n"
-                    f"Har {REFERRALS_FOR_MOCK_CREDIT} ta tasdiqlangan hamkasb = +1 mock test."
+                    f"🎟 Mock test uchun kreditingiz yetarli emas. Har {REFERRALS_FOR_MOCK_CREDIT} ta referal = +1 kredit."
                 )
                 return
-
-            spec_qs = await conn.fetch(
-                "SELECT * FROM questions WHERE is_approved = TRUE AND category = 'specialty' ORDER BY RANDOM() LIMIT 35"
-            )
-            std_qs = await conn.fetch(
-                "SELECT * FROM questions WHERE is_approved = TRUE AND category = 'standard' ORDER BY RANDOM() LIMIT 5"
-            )
-            ped_qs = await conn.fetch(
-                "SELECT * FROM questions WHERE is_approved = TRUE AND category = 'pedagogy' ORDER BY RANDOM() LIMIT 10"
-            )
+            spec_qs = await conn.fetch("SELECT * FROM questions WHERE is_approved = TRUE AND category = 'specialty' ORDER BY RANDOM() LIMIT 35")
+            std_qs = await conn.fetch("SELECT * FROM questions WHERE is_approved = TRUE AND category = 'standard' ORDER BY RANDOM() LIMIT 5")
+            ped_qs = await conn.fetch("SELECT * FROM questions WHERE is_approved = TRUE AND category = 'pedagogy' ORDER BY RANDOM() LIMIT 10")
             combined = [dict(r) for r in (*spec_qs, *std_qs, *ped_qs)]
             if not combined:
-                # Bazada hali mock savollar boʻlmasa, kreditni qaytaramiz
-                await conn.execute(
-                    "UPDATE users SET mock_credits = mock_credits + 1 WHERE user_id = $1",
-                    user_id,
-                )
-                await message.answer(
-                    "⏳ Mock test (50/75) savollari hali bazaga kiritilmagan. Kreditingiz qaytarildi."
-                )
+                await conn.execute("UPDATE users SET mock_credits = mock_credits + 1 WHERE user_id = $1", user_id)
+                await message.answer("⏳ Mock savollar hali bazaga kiritilmagan. Kredit qaytarildi.")
                 return
-
             random.shuffle(combined)
             session_id = await conn.fetchval(
-                """
-                INSERT INTO mock_sessions (user_id, total_questions, status)
-                VALUES ($1, $2, 'in_progress')
-                RETURNING id
-                """,
-                user_id,
-                len(combined),
+                "INSERT INTO mock_sessions (user_id, total_questions, status) VALUES ($1, $2, 'in_progress') RETURNING id",
+                user_id, len(combined),
             )
 
     active_sessions[user_id] = {
@@ -953,8 +1250,7 @@ async def start_mock_test(message: Message, bot: Bot):
         "score": 0,
     }
     await message.answer(
-        f"📝 Mock test boshlandi! Qolgan kredit: **{updated['mock_credits']} ta**\n"
-        f"Savollar: **{len(combined)} ta** | Vaqt: **75 daqiqa**",
+        f"📝 Mock test boshlandi! Qolgan kredit: **{updated['mock_credits']} ta**\nSavollar: **{len(combined)} ta** | Vaqt: **75 daqiqa**",
         parse_mode="Markdown",
     )
     await send_question(message, user_id, edit=False)
@@ -967,21 +1263,17 @@ async def cb_answer_question(call: CallbackQuery):
     if not sess:
         await call.answer("Sessiya topilmadi.", show_alert=True)
         return
-
     if sess["mode"] == "mock" and datetime.utcnow() > sess["expires_at"]:
         sess["index"] = len(sess["questions"])
         await call.answer("⏰ 75 daqiqalik vaqt tugadi!", show_alert=True)
         await send_question(call.message, user_id, edit=True)
         return
-
     _, idx_s, chosen = call.data.split(":")
     idx = int(idx_s)
     if idx != sess["index"]:
-        await call.answer("Bu savol allaqachon oʻtgan.", show_alert=True)
+        await call.answer("Bu savol oʻtgan.", show_alert=True)
         return
-
-    q = sess["questions"][idx]
-    if chosen == q["correct_option"].strip().upper():
+    if chosen == sess["questions"][idx]["correct_option"].strip().upper():
         sess["score"] += 1
     sess["index"] += 1
     await call.answer()
@@ -994,10 +1286,8 @@ async def main():
         raise RuntimeError("BOT_TOKEN kiritilmagan")
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL kiritilmagan")
-
     db_pool = await asyncpg.create_pool(DATABASE_URL)
     await init_db(db_pool)
-
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
     dp.include_router(router)
