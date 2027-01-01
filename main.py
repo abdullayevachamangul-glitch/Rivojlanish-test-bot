@@ -33,7 +33,7 @@ router = Router()
 db_pool: asyncpg.Pool | None = None
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
 ALLOWED_BOOK_EXTENSIONS = (".pdf", ".docx", ".doc")
 DEFAULT_DIRECTIONS = [
@@ -61,6 +61,7 @@ class AdminStates(StatesGroup):
     # AI savol yaratish
     waiting_ai_topic = State()
     waiting_ai_category = State()
+    waiting_ai_difficulty = State()
     waiting_ai_count = State()
 
     # Savolni tahrirlash
@@ -208,6 +209,17 @@ def category_kb(prefix: str) -> InlineKeyboardMarkup:
     )
 
 
+def difficulty_kb(prefix: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🟢 Oson (boshlangʻich bilim)", callback_data=f"{prefix}:easy")],
+            [InlineKeyboardButton(text="🟡 Oʻrta (tahliliy)", callback_data=f"{prefix}:medium")],
+            [InlineKeyboardButton(text="🔴 Qiyin (situatsion / keys)", callback_data=f"{prefix}:hard")],
+            [InlineKeyboardButton(text="🎯 Aralash (attestatsiya)", callback_data=f"{prefix}:mixed")],
+        ]
+    )
+
+
 def book_delete_kb(book_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -302,15 +314,6 @@ async def send_sub_required(message: Message):
 
 
 def parse_manual_question(raw: str) -> dict | None:
-    """
-    Kutilgan format:
-    Savol matni
-    A) ...
-    B) ...
-    C) ...
-    D) ...
-    Javob: B
-    """
     lines = [ln.strip() for ln in raw.strip().splitlines() if ln.strip()]
     if len(lines) < 6:
         return None
@@ -341,20 +344,40 @@ def parse_manual_question(raw: str) -> dict | None:
     }
 
 
-async def generate_ai_questions(book_title: str, topic_title: str, count: int) -> list[dict]:
+async def generate_ai_questions(
+    book_title: str, topic_title: str, count: int, difficulty: str = "medium"
+) -> list[dict]:
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY sozlanmagan.")
 
     from google import genai
+
+    difficulty_map = {
+        "easy": (
+            "OSON daraja: asosiy tushuncha, ta'rif va faktlarni eslab qolishga qaratilgan savollar."
+        ),
+        "medium": (
+            "O'RTA daraja: tushunchalarni taqqoslash, farqlash va bog'liqligini tushunishga qaratilgan savollar."
+        ),
+        "hard": (
+            "QIYIN (akademik/situatsion) daraja: maktab va bog'cha psixologi amaliyotidagi real vaziyatlar (keys), "
+            "muammoli holat tahlili va chuqur mantiqiy fikrlashni talab qiluvchi savollar."
+        ),
+        "mixed": (
+            "ARALASH attestatsiya darajasi: taxminan 30% oson, 40% o'rta va 30% qiyin situatsion (keys) savollar."
+        ),
+    }
+    diff_text = difficulty_map.get(difficulty, difficulty_map["medium"])
 
     client = genai.Client(api_key=GEMINI_API_KEY)
     prompt = (
         f"Psixologiya attestatsiyasi uchun o'zbek tilida (lotin) {count} ta ko'p tanlovli test savoli tuz.\n"
         f"Kitob: {book_title}\n"
         f"Mavzu: {topic_title}\n"
+        f"Qiyinlik darajasi: {diff_text}\n"
         "Qoidalar:\n"
         "- Har bir savolda 4 ta variant (A, B, C, D) bo'lsin.\n"
-        "- Variantlar uzunligi va mazmuniy murakkabligi bir-biriga yaqin bo'lsin.\n"
+        "- Variantlar (chalg'ituvchi javoblar) to'g'ri javob bilan uzunligi va mazmuniy nozikligi bo'yicha bir xil bo'lsin.\n"
         "- Faqat JSON massiv qaytar: "
         '[{"question":"...","A":"...","B":"...","C":"...","D":"...","correct":"B"}]'
     )
@@ -724,6 +747,20 @@ async def cb_ai_cat(call: CallbackQuery, state: FSMContext):
         return
     cat = call.data.split(":")[1]
     await state.update_data(category=cat)
+    await state.set_state(AdminStates.waiting_ai_difficulty)
+    await call.message.edit_text(
+        "📊 Savollar qiyinlik darajasini tanlang:",
+        reply_markup=difficulty_kb("ai_diff"),
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("ai_diff:"))
+async def cb_ai_diff(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    diff = call.data.split(":")[1]
+    await state.update_data(difficulty=diff)
     await state.set_state(AdminStates.waiting_ai_count)
     await call.message.edit_text("🔢 Nechta savol yaratilsin? (1 dan 10 gacha son yozing)")
     await call.answer()
@@ -741,6 +778,7 @@ async def ai_q_generate(message: Message, state: FSMContext):
     data = await state.get_data()
     topic_id = data["topic_id"]
     category = data["category"]
+    difficulty = data.get("difficulty", "medium")
 
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -755,7 +793,7 @@ async def ai_q_generate(message: Message, state: FSMContext):
 
     msg = await message.answer("⏳ Gemini savollar tayyorlamoqda...")
     try:
-        qs = await generate_ai_questions(row["book_title"], row["topic_title"], count)
+        qs = await generate_ai_questions(row["book_title"], row["topic_title"], count, difficulty)
     except Exception as e:
         await state.clear()
         await msg.edit_text(f"❌ AI xatosi: `{e}`", parse_mode="Markdown")
