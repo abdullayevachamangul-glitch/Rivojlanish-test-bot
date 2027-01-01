@@ -2,7 +2,9 @@ import asyncio
 import logging
 import asyncpg
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     Message,
     CallbackQuery,
@@ -26,6 +28,16 @@ router = Router()
 db_pool: asyncpg.Pool | None = None
 
 
+class AdminStates(StatesGroup):
+    waiting_book_title = State()
+    waiting_credit_input = State()
+    waiting_broadcast = State()
+
+
+def is_admin(user_id: int | None) -> bool:
+    return bool(user_id is not None and user_id in ADMIN_IDS)
+
+
 async def init_db(pool: asyncpg.Pool):
     async with pool.acquire() as conn:
         await conn.execute(
@@ -37,8 +49,10 @@ async def init_db(pool: asyncpg.Pool):
                 referrer_id BIGINT,
                 referral_count INT DEFAULT 0,
                 mock_credits INT DEFAULT 0,
+                is_blocked BOOLEAN DEFAULT FALSE,
                 created_at TIMESTAMP DEFAULT NOW()
             );
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE;
             CREATE TABLE IF NOT EXISTS books (
                 id SERIAL PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -98,17 +112,30 @@ def sub_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def main_menu() -> ReplyKeyboardMarkup:
+def main_menu(user_id: int | None = None) -> ReplyKeyboardMarkup:
+    rows = [
+        [KeyboardButton(text="📚 Mavzuli testlar"), KeyboardButton(text="📝 Mock test (50/75)")],
+        [KeyboardButton(text="🎁 Hamkasb taklif qilish"), KeyboardButton(text="📊 Natijalarim")],
+    ]
+    if is_admin(user_id):
+        rows.append([KeyboardButton(text="🛠 Admin panel")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+
+def admin_menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="📚 Mavzuli testlar"), KeyboardButton(text="📝 Mock test (50/75)")],
-            [KeyboardButton(text="🎁 Hamkasb taklif qilish"), KeyboardButton(text="📊 Natijalarim")],
+            [KeyboardButton(text="📈 Statistika"), KeyboardButton(text="📖 Kitob qoʻshish")],
+            [KeyboardButton(text="🎟 Kredit berish"), KeyboardButton(text="📢 Eʼlon yuborish")],
+            [KeyboardButton(text="⬅️ Oddiy menyu")],
         ],
         resize_keyboard=True,
     )
 
 
 async def is_subscribed(bot: Bot, user_id: int) -> bool:
+    if is_admin(user_id):
+        return True
     allowed = {"creator", "administrator", "member"}
     for chat in (REQUIRED_CHANNEL, REQUIRED_GROUP):
         try:
@@ -121,7 +148,8 @@ async def is_subscribed(bot: Bot, user_id: int) -> bool:
 
 
 @router.message(CommandStart())
-async def cmd_start(message: Message, bot: Bot):
+async def cmd_start(message: Message, bot: Bot, state: FSMContext):
+    await state.clear()
     user = message.from_user
     if not user:
         return
@@ -178,7 +206,7 @@ async def cmd_start(message: Message, bot: Bot):
     await message.answer(
         "✨ Assalomu alaykum! **Rivojlanish Maktabi Test** botiga xush kelibsiz.",
         parse_mode="Markdown",
-        reply_markup=main_menu(),
+        reply_markup=main_menu(user.id),
     )
 
 
@@ -186,11 +214,183 @@ async def cmd_start(message: Message, bot: Bot):
 async def cb_check_sub(call: CallbackQuery, bot: Bot):
     if await is_subscribed(bot, call.from_user.id):
         await call.message.edit_text("✅ Obuna tasdiqlandi!")
-        await call.message.answer("🏠 Asosiy menyu:", reply_markup=main_menu())
+        await call.message.answer(
+            "🏠 Asosiy menyu:", reply_markup=main_menu(call.from_user.id)
+        )
     else:
         await call.answer(
             "❗ Hali kanal yoki guruhga aʼzo emassiz.", show_alert=True
         )
+
+
+@router.message(Command("admin"))
+@router.message(F.text == "🛠 Admin panel")
+async def open_admin(message: Message, state: FSMContext):
+    await state.clear()
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer(
+        "🛠 **Admin boshqaruv paneli**\nKerakli boʻlimni tanlang:",
+        parse_mode="Markdown",
+        reply_markup=admin_menu(),
+    )
+
+
+@router.message(F.text == "⬅️ Oddiy menyu")
+async def back_to_main(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "🏠 Asosiy menyu:", reply_markup=main_menu(message.from_user.id)
+    )
+
+
+@router.message(F.text == "📈 Statistika")
+async def admin_stats(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        users_cnt = await conn.fetchval("SELECT COUNT(*) FROM users")
+        refs_sum = await conn.fetchval("SELECT COALESCE(SUM(referral_count), 0) FROM users")
+        credits_sum = await conn.fetchval("SELECT COALESCE(SUM(mock_credits), 0) FROM users")
+        books_cnt = await conn.fetchval("SELECT COUNT(*) FROM books")
+        topics_cnt = await conn.fetchval("SELECT COUNT(*) FROM topics")
+        questions_cnt = await conn.fetchval("SELECT COUNT(*) FROM questions")
+
+    await message.answer(
+        "📈 **Bot statistikasi**\n\n"
+        f"👤 Foydalanuvchilar: {users_cnt} ta\n"
+        f"🔗 Jami referallar: {refs_sum} ta\n"
+        f"🎟 Jami mock kreditlar: {credits_sum} ta\n"
+        f"📚 Kitoblar: {books_cnt} ta\n"
+        f"📌 Mavzular: {topics_cnt} ta\n"
+        f"❓ Savollar: {questions_cnt} ta",
+        parse_mode="Markdown",
+    )
+
+
+@router.message(F.text == "📖 Kitob qoʻshish")
+async def admin_add_book_start(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.set_state(AdminStates.waiting_book_title)
+    await message.answer(
+        "📖 Yangi kitob nomini yuboring (masalan: *Rivojlanish psixologiyasi*).\n"
+        "Bekor qilish uchun /start bosing.",
+        parse_mode="Markdown",
+    )
+
+
+@router.message(AdminStates.waiting_book_title)
+async def admin_add_book_save(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    title = (message.text or "").strip()
+    if not title:
+        await message.answer("❗ Kitob nomi boʻsh boʻlmasin.")
+        return
+
+    async with db_pool.acquire() as conn:
+        book_id = await conn.fetchval(
+            "INSERT INTO books (title) VALUES ($1) RETURNING id", title
+        )
+    await state.clear()
+    await message.answer(
+        f"✅ Kitob saqlandi: **{title}** (ID: `{book_id}`)",
+        parse_mode="Markdown",
+        reply_markup=admin_menu(),
+    )
+
+
+@router.message(F.text == "🎟 Kredit berish")
+async def admin_credit_start(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.set_state(AdminStates.waiting_credit_input)
+    await message.answer(
+        "🎟 Foydalanuvchi ID va kredit sonini boʻsh joy bilan yuboring.\n"
+        "Masalan: `812148481 2`",
+        parse_mode="Markdown",
+    )
+
+
+@router.message(AdminStates.waiting_credit_input)
+async def admin_credit_save(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").strip().split()
+    if len(parts) != 2 or not parts[0].isdigit():
+        await message.answer("❗ Format notoʻgʻri. Masalan: `812148481 2`", parse_mode="Markdown")
+        return
+
+    target_id = int(parts[0])
+    try:
+        delta = int(parts[1])
+    except ValueError:
+        await message.answer("❗ Kredit soni butun son boʻlsin.")
+        return
+
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE users
+            SET mock_credits = GREATEST(0, mock_credits + $1)
+            WHERE user_id = $2
+            RETURNING mock_credits
+            """,
+            delta,
+            target_id,
+        )
+    await state.clear()
+    if not row:
+        await message.answer("❗ Bunday `user_id` bazada topilmadi.", parse_mode="Markdown", reply_markup=admin_menu())
+        return
+    await message.answer(
+        f"✅ `{target_id}` foydalanuvchining krediti yangilandi. Joriy balans: **{row['mock_credits']} ta**",
+        parse_mode="Markdown",
+        reply_markup=admin_menu(),
+    )
+
+
+@router.message(F.text == "📢 Eʼlon yuborish")
+async def admin_broadcast_start(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.set_state(AdminStates.waiting_broadcast)
+    await message.answer(
+        "📢 Barcha foydalanuvchilarga yuboriladigan eʼlon matnini kiriting."
+    )
+
+
+@router.message(AdminStates.waiting_broadcast)
+async def admin_broadcast_send(message: Message, state: FSMContext, bot: Bot):
+    if not is_admin(message.from_user.id):
+        return
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer("❗ Xabar matni boʻsh boʻlmasin.")
+        return
+
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT user_id FROM users WHERE COALESCE(is_blocked, FALSE) = FALSE"
+        )
+
+    sent = 0
+    failed = 0
+    for r in rows:
+        uid = r["user_id"]
+        try:
+            await bot.send_message(uid, text)
+            sent += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            failed += 1
+
+    await state.clear()
+    await message.answer(
+        f"📢 Eʼlon yakunlandi.\n✅ Yetkazildi: {sent} ta\n⚠️ Xato/blok: {failed} ta",
+        reply_markup=admin_menu(),
+    )
 
 
 @router.message(F.text == "🎁 Hamkasb taklif qilish")
@@ -228,15 +428,16 @@ async def my_stats(message: Message):
 
 @router.message(F.text.in_({"📚 Mavzuli testlar", "📝 Mock test (50/75)"}))
 async def coming_soon(message: Message):
-    is_admin = message.from_user.id in ADMIN_IDS
+    is_admin_user = is_admin(message.from_user.id)
     extra = (
-        "\n\n🛠 Admin eslatmasi: kitob faylidan SI generatsiya va 50/75 mock moduli keyingi bosqichda ulanadi."
-        if is_admin
+        "\n\n🛠 Admin eslatmasi: **🛠 Admin panel** tugmasi orqali kitob, kredit va eʼlon boshqarishingiz mumkin. Yoʻnalish → Kitob → Mavzu va 50/75 mock keyingi bosqichda ulanadi."
+        if is_admin_user
         else ""
     )
     await message.answer(
         "⏳ Bu boʻlim tayyorlanmoqda. Hozircha hamkasb taklif qilib mock kredit yigʻishingiz mumkin."
-        + extra
+        + extra,
+        parse_mode="Markdown",
     )
 
 
