@@ -42,6 +42,15 @@ DEFAULT_DIRECTIONS = [
     ("Pedagogik psixologiya", 3),
     ("Yosh va ijtimoiy psixologiya", 4),
     ("Diagnostika va korreksiya", 5),
+    ("Deviant xulq psixologiyasi", 6),
+    ("Oila psixologiyasi", 7),
+    ("Inklyuziv taʼlim", 8),
+    ("Kasb psixologiyasi", 9),
+    ("Yosh va pedagogik psixologiya", 10),
+    ("Ontogenez psixologiyasi", 11),
+    ("Taraqqiyot psixologiyasi", 12),
+    ("Maktabgacha davr psixologiyasi", 13),
+    ("Boshqa", 99),
 ]
 
 active_sessions: dict[int, dict] = {}
@@ -145,7 +154,7 @@ async def init_db(pool: asyncpg.Pool):
                 """
                 INSERT INTO directions (title, sort_order)
                 VALUES ($1, $2)
-                ON CONFLICT (title) DO NOTHING
+                ON CONFLICT (title) DO UPDATE SET sort_order = EXCLUDED.sort_order
                 """,
                 title,
                 order,
@@ -658,14 +667,21 @@ async def admin_list_books(message: Message):
     if not is_admin(message.from_user.id):
         return
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch("SELECT id, title, file_name FROM books ORDER BY id DESC LIMIT 20")
+        rows = await conn.fetch(
+            """
+            SELECT b.id, b.title, b.file_name, COALESCE(d.title, 'Boshqa') AS dir_title
+            FROM books b
+            LEFT JOIN directions d ON d.id = b.direction_id
+            ORDER BY b.id DESC LIMIT 20
+            """
+        )
     if not rows:
         await message.answer("📚 Hozircha kitob yoʻq.", reply_markup=admin_menu())
         return
     for r in rows:
         f_info = f" — `{r['file_name']}`" if r["file_name"] else ""
         await message.answer(
-            f"ID: `{r['id']}` | **{r['title']}**{f_info}",
+            f"ID: `{r['id']}` | 🧭 {r['dir_title']} | **{r['title']}**{f_info}",
             parse_mode="Markdown",
             reply_markup=book_delete_kb(r["id"]),
         )
@@ -822,7 +838,8 @@ async def ai_q_generate(message: Message, state: FSMContext):
     await state.clear()
     await msg.edit_text(
         f"✅ {inserted} ta savol qoralama (tasdiqlanmagan) holatda saqlandi.\n"
-        "Ularni **📝 Savollar bazasi** dan tekshirib tasdiqlang."
+        "Ularni **📝 Savollar bazasi** dan tekshirib tasdiqlang.",
+        parse_mode="Markdown",
     )
 
 
@@ -916,9 +933,11 @@ async def list_questions_admin(message: Message):
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT id, category, question_text, option_a, option_b, option_c, option_d, correct_option, is_approved
-            FROM questions
-            ORDER BY is_approved ASC, id DESC
+            SELECT q.id, q.category, q.question_text, q.option_a, q.option_b, q.option_c, q.option_d,
+                   q.correct_option, q.is_approved, COALESCE(t.title, 'Mavzusiz') AS topic_title
+            FROM questions q
+            LEFT JOIN topics t ON t.id = q.topic_id
+            ORDER BY q.is_approved ASC, q.id DESC
             LIMIT 10
             """
         )
@@ -928,7 +947,7 @@ async def list_questions_admin(message: Message):
     for r in rows:
         status = "✅ Tasdiqlangan" if r["is_approved"] else "⏳ Qoralama"
         text = (
-            f"ID: `{r['id']}` | {status} | `{r['category']}`\n"
+            f"ID: `{r['id']}` | {status} | `{r['category']}` | 📌 {r['topic_title']}\n"
             f"**{r['question_text']}**\n"
             f"A) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\n"
             f"Javob: **{r['correct_option']}**"
@@ -1161,8 +1180,19 @@ async def cb_back_dirs(call: CallbackQuery):
 async def cb_direction_books(call: CallbackQuery):
     dir_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
-        d_title = await conn.fetchval("SELECT title FROM directions WHERE id = $1", dir_id)
-        books = await conn.fetch("SELECT id, title FROM books WHERE direction_id = $1 ORDER BY id", dir_id)
+        d_row = await conn.fetchrow("SELECT title, sort_order FROM directions WHERE id = $1", dir_id)
+        d_title = d_row["title"] if d_row else "Yoʻnalish"
+        is_other = bool(d_row and d_row["sort_order"] == 99)
+        if is_other:
+            books = await conn.fetch(
+                "SELECT id, title FROM books WHERE direction_id = $1 OR direction_id IS NULL ORDER BY id",
+                dir_id,
+            )
+        else:
+            books = await conn.fetch(
+                "SELECT id, title FROM books WHERE direction_id = $1 ORDER BY id",
+                dir_id,
+            )
     if not books:
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Yoʻnalishlar", callback_data="back_dirs")]])
         await call.message.edit_text(f"🧭 **{d_title}** yoʻnalishida hali kitob yoʻq.", parse_mode="Markdown", reply_markup=kb)
