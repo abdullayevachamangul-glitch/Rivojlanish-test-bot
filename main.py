@@ -29,7 +29,7 @@ db_pool: asyncpg.Pool | None = None
 
 
 class AdminStates(StatesGroup):
-    waiting_book_title = State()
+    waiting_book_input = State()
     waiting_credit_input = State()
     waiting_broadcast = State()
 
@@ -56,8 +56,12 @@ async def init_db(pool: asyncpg.Pool):
             CREATE TABLE IF NOT EXISTS books (
                 id SERIAL PRIMARY KEY,
                 title TEXT NOT NULL,
+                file_id TEXT,
+                file_name TEXT,
                 created_at TIMESTAMP DEFAULT NOW()
             );
+            ALTER TABLE books ADD COLUMN IF NOT EXISTS file_id TEXT;
+            ALTER TABLE books ADD COLUMN IF NOT EXISTS file_name TEXT;
             CREATE TABLE IF NOT EXISTS topics (
                 id SERIAL PRIMARY KEY,
                 book_id INT REFERENCES books(id) ON DELETE CASCADE,
@@ -126,10 +130,37 @@ def admin_menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📈 Statistika"), KeyboardButton(text="📖 Kitob qoʻshish")],
-            [KeyboardButton(text="🎟 Kredit berish"), KeyboardButton(text="📢 Eʼlon yuborish")],
-            [KeyboardButton(text="⬅️ Oddiy menyu")],
+            [KeyboardButton(text="📚 Kitoblarim"), KeyboardButton(text="🎟 Kredit berish")],
+            [KeyboardButton(text="📢 Eʼlon yuborish"), KeyboardButton(text="⬅️ Oddiy menyu")],
         ],
         resize_keyboard=True,
+    )
+
+
+def book_delete_kb(book_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🗑 Oʻchirish", callback_data=f"del_book_ask:{book_id}"
+                )
+            ]
+        ]
+    )
+
+
+def book_confirm_kb(book_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Ha, oʻchiraman", callback_data=f"del_book_yes:{book_id}"
+                ),
+                InlineKeyboardButton(
+                    text="❌ Bekor", callback_data=f"del_book_no:{book_id}"
+                ),
+            ]
+        ]
     )
 
 
@@ -272,33 +303,113 @@ async def admin_stats(message: Message):
 async def admin_add_book_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
-    await state.set_state(AdminStates.waiting_book_title)
+    await state.set_state(AdminStates.waiting_book_input)
     await message.answer(
-        "📖 Yangi kitob nomini yuboring (masalan: *Rivojlanish psixologiyasi*).\n"
+        "📖 Kitob **PDF faylini** yuboring (xohlasangiz izohida nomini yozing) yoki shunchaki kitob nomini yuboring.\n"
         "Bekor qilish uchun /start bosing.",
         parse_mode="Markdown",
     )
 
 
-@router.message(AdminStates.waiting_book_title)
+@router.message(AdminStates.waiting_book_input)
 async def admin_add_book_save(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
-    title = (message.text or "").strip()
-    if not title:
-        await message.answer("❗ Kitob nomi boʻsh boʻlmasin.")
-        return
+
+    file_id = None
+    file_name = None
+    title = None
+
+    if message.document:
+        doc = message.document
+        file_name = doc.file_name or "kitob.pdf"
+        if not file_name.lower().endswith(".pdf"):
+            await message.answer("❗ Hozircha faqat PDF fayl yuklang.")
+            return
+        file_id = doc.file_id
+        caption = (message.caption or "").strip()
+        title = caption if caption else file_name.rsplit(".", 1)[0]
+    else:
+        text = (message.text or "").strip()
+        if not text:
+            await message.answer("❗ Kitob nomini yozing yoki PDF fayl yuboring.")
+            return
+        title = text
 
     async with db_pool.acquire() as conn:
         book_id = await conn.fetchval(
-            "INSERT INTO books (title) VALUES ($1) RETURNING id", title
+            """
+            INSERT INTO books (title, file_id, file_name)
+            VALUES ($1, $2, $3)
+            RETURNING id
+            """,
+            title,
+            file_id,
+            file_name,
         )
     await state.clear()
+    status_line = f"📎 Fayl: `{file_name}`" if file_id else "ℹ️ Faqat nom saqlandi (PDF biriktirilmagan)."
     await message.answer(
-        f"✅ Kitob saqlandi: **{title}** (ID: `{book_id}`)",
+        f"✅ Kitob saqlandi: **{title}** (ID: `{book_id}`)\n{status_line}",
         parse_mode="Markdown",
         reply_markup=admin_menu(),
     )
+
+
+@router.message(F.text == "📚 Kitoblarim")
+async def admin_list_books(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, title, file_name FROM books ORDER BY id DESC LIMIT 20"
+        )
+    if not rows:
+        await message.answer("📚 Hozircha bazada kitob yoʻq.", reply_markup=admin_menu())
+        return
+
+    await message.answer("📚 **Bazadagi kitoblar (oxirgi 20 ta):**", parse_mode="Markdown")
+    for r in rows:
+        f_info = f" — `{r['file_name']}`" if r["file_name"] else " — *(faylsiz)*"
+        await message.answer(
+            f"ID: `{r['id']}` | **{r['title']}**{f_info}",
+            parse_mode="Markdown",
+            reply_markup=book_delete_kb(r["id"]),
+        )
+
+
+@router.callback_query(F.data.startswith("del_book_ask:"))
+async def cb_del_book_ask(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    book_id = int(call.data.split(":")[1])
+    await call.message.edit_reply_markup(reply_markup=book_confirm_kb(book_id))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("del_book_no:"))
+async def cb_del_book_no(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    book_id = int(call.data.split(":")[1])
+    await call.message.edit_reply_markup(reply_markup=book_delete_kb(book_id))
+    await call.answer("Bekor qilindi")
+
+
+@router.callback_query(F.data.startswith("del_book_yes:"))
+async def cb_del_book_yes(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    book_id = int(call.data.split(":")[1])
+    async with db_pool.acquire() as conn:
+        deleted = await conn.fetchval(
+            "DELETE FROM books WHERE id = $1 RETURNING title", book_id
+        )
+    if deleted:
+        await call.message.edit_text(f"🗑 Oʻchirildi: **{deleted}** (ID: `{book_id}`)", parse_mode="Markdown")
+    else:
+        await call.message.edit_text("❗ Kitob allaqachon oʻchirilgan.")
+    await call.answer()
 
 
 @router.message(F.text == "🎟 Kredit berish")
@@ -430,7 +541,7 @@ async def my_stats(message: Message):
 async def coming_soon(message: Message):
     is_admin_user = is_admin(message.from_user.id)
     extra = (
-        "\n\n🛠 Admin eslatmasi: **🛠 Admin panel** tugmasi orqali kitob, kredit va eʼlon boshqarishingiz mumkin. Yoʻnalish → Kitob → Mavzu va 50/75 mock keyingi bosqichda ulanadi."
+        "\n\n🛠 Admin eslatmasi: **🛠 Admin panel** orqali PDF kitob yuklashingiz va **📚 Kitoblarim** da oʻchirishingiz mumkin. Yoʻnalish → Kitob → Mavzu va 50/75 mock keyingi bosqichda ulanadi."
         if is_admin_user
         else ""
     )
