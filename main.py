@@ -157,7 +157,7 @@ async def init_db(pool: asyncpg.Pool):
             -- MOCK MANBALAR: spec | specialty | standard | pedagogy
             CREATE TABLE IF NOT EXISTS mock_resources (
                 id SERIAL PRIMARY KEY,
-                kind TEXT NOT NULL, -- spec | specialty | standard | pedagogy
+                kind TEXT NOT NULL,
                 title TEXT NOT NULL,
                 file_id TEXT,
                 file_name TEXT,
@@ -168,8 +168,8 @@ async def init_db(pool: asyncpg.Pool):
             -- ALOHIDA UMUMIY MOCK BAZA
             CREATE TABLE IF NOT EXISTS mock_bank (
                 id SERIAL PRIMARY KEY,
-                category TEXT NOT NULL DEFAULT 'specialty', -- specialty | standard | pedagogy
-                source TEXT NOT NULL DEFAULT 'manual',    -- ai | manual | docx
+                category TEXT NOT NULL DEFAULT 'specialty',
+                source TEXT NOT NULL DEFAULT 'manual',
                 format_type TEXT NOT NULL DEFAULT 'mixed',
                 question_text TEXT NOT NULL,
                 option_a TEXT NOT NULL,
@@ -256,6 +256,23 @@ def mock_resources_kb() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="📗 Kasb standarti yuklash", callback_data="res_add:standard")],
             [InlineKeyboardButton(text="📙 Pedagogik mahorat kitobi yuklash", callback_data="res_add:pedagogy")],
             [InlineKeyboardButton(text="📋 Yuklangan manbalar roʻyxati", callback_data="res_list")],
+        ]
+    )
+
+
+def resource_delete_kb(res_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="🗑 Oʻchirish", callback_data=f"res_del_ask:{res_id}")]]
+    )
+
+
+def resource_confirm_kb(res_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Ha, oʻchiraman", callback_data=f"res_del_yes:{res_id}"),
+                InlineKeyboardButton(text="❌ Bekor", callback_data=f"res_del_no:{res_id}"),
+            ]
         ]
     )
 
@@ -591,7 +608,9 @@ async def generate_mock_ai_questions(
 
 
 async def generate_ai_questions(book_title: str, topic_title: str, count: int, difficulty: str = "medium") -> list[dict]:
-    return await generate_mock_ai_questions("specialty", "mixed", difficulty, count, "", f"Kitob: {book_title}\nMavzu: {topic_title}")
+    return await generate_mock_ai_questions(
+        "specialty", "mixed", difficulty, count, "", f"Kitob: {book_title}\nMavzu: {topic_title}"
+    )
 
 
 async def generate_mock_ai_feedback(answers_log: list[dict], score: int, total: int) -> str:
@@ -751,15 +770,50 @@ async def save_mock_resource(message: Message, state: FSMContext, bot: Bot):
 
 @router.callback_query(F.data == "res_list")
 async def cb_res_list(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch("SELECT id, kind, title, LENGTH(extracted_text) AS txt_len FROM mock_resources ORDER BY id DESC LIMIT 20")
+        rows = await conn.fetch(
+            "SELECT id, kind, title, LENGTH(extracted_text) AS txt_len FROM mock_resources ORDER BY id DESC LIMIT 20"
+        )
     if not rows:
         await call.answer("📭 Hali manba yuklanmagan.", show_alert=True)
         return
-    lines = ["📋 Yuklangan mock manbalar:"]
+    await call.answer()
     for r in rows:
-        lines.append(f"#{r['id']} [{r['kind']}] {r['title']} ({r['txt_len']} belgi)")
-    await call.message.answer("\n".join(lines))
+        await call.message.answer(
+            f"#{r['id']} | `{r['kind']}` | **{r['title']}** ({r['txt_len']} belgi)",
+            parse_mode="Markdown",
+            reply_markup=resource_delete_kb(r["id"]),
+        )
+
+
+@router.callback_query(F.data.startswith("res_del_ask:"))
+async def cb_res_del_ask(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    res_id = int(call.data.split(":")[1])
+    await call.message.edit_reply_markup(reply_markup=resource_confirm_kb(res_id))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("res_del_no:"))
+async def cb_res_del_no(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    res_id = int(call.data.split(":")[1])
+    await call.message.edit_reply_markup(reply_markup=resource_delete_kb(res_id))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("res_del_yes:"))
+async def cb_res_del_yes(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    res_id = int(call.data.split(":")[1])
+    async with db_pool.acquire() as conn:
+        title = await conn.fetchval("DELETE FROM mock_resources WHERE id=$1 RETURNING title", res_id)
+    await call.message.edit_text(f"🗑 Manba oʻchirildi: **{title or res_id}**", parse_mode="Markdown")
     await call.answer()
 
 
@@ -769,7 +823,11 @@ async def cb_res_list(call: CallbackQuery):
 async def mock_bank_menu(message: Message):
     if not is_admin(message.from_user.id):
         return
-    await message.answer("🧩 **Mock umumiy bazasi** — AI (manba + format), Qoʻlda, DOCX va boshqaruv:", parse_mode="Markdown", reply_markup=mock_admin_kb())
+    await message.answer(
+        "🧩 **Mock umumiy bazasi** — AI (manba + format), Qoʻlda, DOCX va boshqaruv:",
+        parse_mode="Markdown",
+        reply_markup=mock_admin_kb(),
+    )
 
 
 @router.callback_query(F.data == "mb_stats")
@@ -822,6 +880,7 @@ async def cb_mb_list(call: CallbackQuery):
     if not rows:
         await call.answer("📭 Boshqa mock savol yoʻq.", show_alert=True)
         return
+    await call.answer()
     for r in rows:
         st = "✅" if r["is_approved"] else "⏳"
         await call.message.answer(
@@ -830,8 +889,12 @@ async def cb_mb_list(call: CallbackQuery):
             parse_mode="Markdown",
             reply_markup=mock_question_manage_kb(r["id"], r["is_approved"]),
         )
-    await call.message.answer("Sahifalash:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="➡️ Keyingi 5 ta", callback_data=f"mb_list:{offset + 5}")]]))
-    await call.answer()
+    await call.message.answer(
+        "Sahifalash:",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="➡️ Keyingi 5 ta", callback_data=f"mb_list:{offset + 5}")]]
+        ),
+    )
 
 
 @router.callback_query(F.data.startswith("mq_approve:"))
