@@ -36,6 +36,14 @@ db_pool: asyncpg.Pool | None = None
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
+DEFAULT_AI_RULES = (
+    "1. To'g'ri javob (A, B, C yoki D) boshqa 3 ta distraktor variantdan uzunligi, so'z boyligi, "
+    "ohangi va mazmuniy nozikligi bilan umuman ajralib turmasin — to'g'ri javob darhol bilinib qolmasin.\n"
+    "2. Noto'g'ri variantlar (distraktorlar) ham ilmiy, mantiqiy va haqiqatga juda yaqin bo'lsin; "
+    "hech qachon yaqqol xato, kulgili yoki juda qisqa variant yozma.\n"
+    "3. Har bir variant bir xil grammatik shaklda va taxminan teng hajmda bo'lsin."
+)
+
 ALLOWED_BOOK_EXTENSIONS = (".pdf", ".docx", ".doc")
 DEFAULT_DIRECTIONS = [
     ("Umumiy psixologiya", 1),
@@ -70,6 +78,7 @@ class AdminStates(StatesGroup):
     waiting_topic_input = State()
     waiting_credit_input = State()
     waiting_broadcast = State()
+    waiting_ai_rules = State()
 
     # Mavzuli savollar
     waiting_manual_q_text = State()
@@ -79,7 +88,7 @@ class AdminStates(StatesGroup):
     waiting_edit_q_options = State()
     waiting_edit_q_answer = State()
 
-    # Mock manbalar (spetsifikatsiya + 3 yo'nalish kitoblari)
+    # Mock manbalar
     waiting_resource_file = State()
 
     # Mock umumiy baza: AI, Qo'lda, DOCX
@@ -103,6 +112,11 @@ async def init_db(pool: asyncpg.Pool):
     async with pool.acquire() as conn:
         await conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS users (
                 user_id BIGINT PRIMARY KEY,
                 username TEXT,
@@ -198,6 +212,14 @@ async def init_db(pool: asyncpg.Pool):
             );
             """
         )
+        await conn.execute(
+            """
+            INSERT INTO bot_settings (key, value)
+            VALUES ('ai_rules', $1)
+            ON CONFLICT (key) DO NOTHING
+            """,
+            DEFAULT_AI_RULES,
+        )
         for title, order in DEFAULT_DIRECTIONS:
             await conn.execute(
                 """
@@ -208,6 +230,11 @@ async def init_db(pool: asyncpg.Pool):
                 title,
                 order,
             )
+
+
+async def get_ai_rules(conn: asyncpg.Connection) -> str:
+    val = await conn.fetchval("SELECT value FROM bot_settings WHERE key='ai_rules'")
+    return (val or DEFAULT_AI_RULES).strip()
 
 
 def sub_keyboard() -> InlineKeyboardMarkup:
@@ -234,14 +261,24 @@ def admin_menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📈 Statistika"), KeyboardButton(text="🩺 Bot salomatligi")],
-            [KeyboardButton(text="🧩 Mock baza (AI/Qoʻlda/DOCX)"), KeyboardButton(text="🗂 Mock manbalar (Spets. & Kitob)")],
-            [KeyboardButton(text="📖 Kitob qoʻshish"), KeyboardButton(text="📌 Mavzu qoʻshish")],
-            [KeyboardButton(text="📚 Kitoblarim"), KeyboardButton(text="🤖 AI savol yaratish")],
-            [KeyboardButton(text="✍️ Qoʻlda savol qoʻshish"), KeyboardButton(text="📝 Savollar bazasi")],
-            [KeyboardButton(text="🎟 Kredit berish"), KeyboardButton(text="📢 Eʼlon yuborish")],
-            [KeyboardButton(text="⬅️ Oddiy menyu")],
+            [KeyboardButton(text="🧠 AI koʻrsatmalari"), KeyboardButton(text="🧩 Mock baza (AI/Qoʻlda/DOCX)")],
+            [KeyboardButton(text="🗂 Mock manbalar (Spets. & Kitob)"), KeyboardButton(text="📖 Kitob qoʻshish")],
+            [KeyboardButton(text="📌 Mavzu qoʻshish"), KeyboardButton(text="📚 Kitoblarim")],
+            [KeyboardButton(text="🤖 AI savol yaratish"), KeyboardButton(text="✍️ Qoʻlda savol qoʻshish")],
+            [KeyboardButton(text="📝 Savollar bazasi"), KeyboardButton(text="🎟 Kredit berish")],
+            [KeyboardButton(text="📢 Eʼlon yuborish"), KeyboardButton(text="⬅️ Oddiy menyu")],
         ],
         resize_keyboard=True,
+    )
+
+
+def ai_rules_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✏️ Yangi koʻrsatma yozish", callback_data="ai_rules_edit")],
+            [InlineKeyboardButton(text="➕ Kamchilik qoʻshish", callback_data="ai_rules_append")],
+            [InlineKeyboardButton(text="♻️ Standartga qaytarish", callback_data="ai_rules_reset")],
+        ]
     )
 
 
@@ -558,6 +595,7 @@ async def generate_mock_ai_questions(
     count: int,
     spec_text: str,
     source_text: str,
+    custom_rules: str = "",
 ) -> list[dict]:
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY sozlanmagan.")
@@ -582,14 +620,16 @@ async def generate_mock_ai_questions(
         "mixed": "Aralash (oson/o'rta/qiyin)",
     }
 
+    rules_block = (custom_rules or DEFAULT_AI_RULES).strip()
     prompt = (
         f"Sen O'zbekiston psixologlari attestatsiyasi uchun test metodologisan.\n"
         f"Bo'lim: {cat_names.get(category, category)}\n"
         f"Soni: {count} ta | Qiyinlik: {diff_map.get(difficulty, difficulty)}\n"
-        f"Format talabi: {format_instructions.get(format_type, format_instructions['mixed'])}\n"
-        "MUHIM QOIDALAR:\n"
+        f"Format talabi: {format_instructions.get(format_type, format_instructions['mixed'])}\n\n"
+        f"ADMINNING QAT'IY KO'RSATMALARI (HAR BIR SAVOLDA AMAL QIL):\n{rules_block}\n\n"
+        "ASOSIY QOIDALAR:\n"
         "1. Savollar faqat quyidagi SPETSIFIKATSIYA (xarita) va MANBA ADABIYOTLAR asosida tuzilsin.\n"
-        "2. Variantlar (A, B, C, D) uzunligi va mazmuniy nozikligi bo'yicha bir xil bo'lsin; shablon/namuna matn yozma.\n"
+        "2. Shablon/namuna matn yozma.\n"
         "3. Faqat JSON massiv qaytar: "
         '[{"question":"...","A":"...","B":"...","C":"...","D":"...","correct":"B"}]\n\n'
         f"SPETSIFIKATSIYA (XARITA):\n{spec_text[:6000] if spec_text else 'Kiritilmagan'}\n\n"
@@ -623,9 +663,15 @@ async def generate_mock_ai_questions(
     return result
 
 
-async def generate_ai_questions(book_title: str, topic_title: str, count: int, difficulty: str = "medium") -> list[dict]:
+async def generate_ai_questions(
+    book_title: str,
+    topic_title: str,
+    count: int,
+    difficulty: str = "medium",
+    custom_rules: str = "",
+) -> list[dict]:
     return await generate_mock_ai_questions(
-        "specialty", "mixed", difficulty, count, "", f"Kitob: {book_title}\nMavzu: {topic_title}"
+        "specialty", "mixed", difficulty, count, "", f"Kitob: {book_title}\nMavzu: {topic_title}", custom_rules
     )
 
 
@@ -763,6 +809,82 @@ async def back_to_main(message: Message, state: FSMContext):
     await message.answer("🏠 Asosiy menyu:", reply_markup=main_menu(message.from_user.id))
 
 
+# ---------------- AI KO'RSATMALARI (DOIMIY QOIDALAR) ----------------
+
+@router.message(F.text == "🧠 AI koʻrsatmalari")
+async def admin_ai_rules(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        rules = await get_ai_rules(conn)
+    await message.answer(
+        f"🧠 Hozirgi AI savol tuzish koʻrsatmalari:\n\n{rules}",
+        reply_markup=ai_rules_kb(),
+    )
+
+
+@router.callback_query(F.data == "ai_rules_edit")
+async def cb_ai_rules_edit(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await state.update_data(ai_rules_mode="replace")
+    await state.set_state(AdminStates.waiting_ai_rules)
+    await call.message.answer("✏️ AI uchun yangi koʻrsatmalarni toʻliq yozib yuboring (eski qoidalar oʻrniga yoziladi):")
+    await call.answer()
+
+
+@router.callback_query(F.data == "ai_rules_append")
+async def cb_ai_rules_append(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await state.update_data(ai_rules_mode="append")
+    await state.set_state(AdminStates.waiting_ai_rules)
+    await call.message.answer("➕ AI tuzgan savollardagi kamchilik yoki qoʻshimcha qoidani yozing:")
+    await call.answer()
+
+
+@router.callback_query(F.data == "ai_rules_reset")
+async def cb_ai_rules_reset(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO bot_settings (key, value) VALUES ('ai_rules', $1) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
+            DEFAULT_AI_RULES,
+        )
+    await call.message.edit_text(
+        f"♻️ Standart koʻrsatmalarga qaytarildi:\n\n{DEFAULT_AI_RULES}",
+        reply_markup=ai_rules_kb(),
+    )
+    await call.answer("Tiklandi")
+
+
+@router.message(AdminStates.waiting_ai_rules)
+async def save_ai_rules(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    txt = (message.text or "").strip()
+    if not txt:
+        await message.answer("❗ Matn boʻsh boʻlmasin.")
+        return
+    mode = (await state.get_data()).get("ai_rules_mode", "replace")
+    async with db_pool.acquire() as conn:
+        if mode == "append":
+            current = await get_ai_rules(conn)
+            new_val = f"{current}\n- {txt}"
+        else:
+            new_val = txt
+        await conn.execute(
+            "INSERT INTO bot_settings (key, value) VALUES ('ai_rules', $1) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
+            new_val,
+        )
+    await state.clear()
+    await message.answer(
+        f"✅ AI koʻrsatmalari saqlandi! Keyingi barcha AI savollar shu qoida bilan tuziladi.\n\n{new_val}",
+        reply_markup=admin_menu(),
+    )
+
+
 @router.message(F.text == "📈 Statistika")
 async def admin_stats(message: Message):
     if not is_admin(message.from_user.id):
@@ -782,7 +904,7 @@ async def admin_stats(message: Message):
     )
 
 
-# ---------------- BOT SALOMATLIGI (NAZORAT BO'LIMI) ----------------
+# ---------------- BOT SALOMATLIGI ----------------
 
 @router.message(F.text == "🩺 Bot salomatligi")
 async def admin_health(message: Message):
@@ -859,7 +981,7 @@ async def cb_health_books(call: CallbackQuery):
     await call.answer()
 
 
-# ---------------- MOCK MANBALAR (SPETSIFIKATSIYA & 3 KITOB) ----------------
+# ---------------- MOCK MANBALAR ----------------
 
 @router.message(F.text == "🗂 Mock manbalar (Spets. & Kitob)")
 async def mock_resources_menu(message: Message):
@@ -971,7 +1093,7 @@ async def cb_res_del_yes(call: CallbackQuery):
     await call.answer()
 
 
-# ---------------- MOCK UMUMIY BAZA (AI / QO'LDA / DOCX / BOSHQARUV) ----------------
+# ---------------- MOCK UMUMIY BAZA ----------------
 
 @router.message(F.text == "🧩 Mock baza (AI/Qoʻlda/DOCX)")
 async def mock_bank_menu(message: Message):
@@ -1180,13 +1302,14 @@ async def save_mb_ai_count(message: Message, state: FSMContext):
     async with db_pool.acquire() as conn:
         spec_rows = await conn.fetch("SELECT extracted_text FROM mock_resources WHERE kind='spec' ORDER BY id DESC LIMIT 3")
         src_rows = await conn.fetch("SELECT extracted_text FROM mock_resources WHERE kind=$1 ORDER BY id DESC LIMIT 5", cat)
+        rules = await get_ai_rules(conn)
 
     spec_text = "\n\n".join(r["extracted_text"] for r in spec_rows if r["extracted_text"])
     src_text = "\n\n".join(r["extracted_text"] for r in src_rows if r["extracted_text"])
 
-    msg = await message.answer("⏳ Spetsifikatsiya va manbalar asosida savollar tuzilmoqda...")
+    msg = await message.answer("⏳ Spetsifikatsiya, manbalar va sizning AI koʻrsatmalaringiz asosida savollar tuzilmoqda...")
     try:
-        qs = await generate_mock_ai_questions(cat, fmt, diff, int(raw), spec_text, src_text)
+        qs = await generate_mock_ai_questions(cat, fmt, diff, int(raw), spec_text, src_text, rules)
     except Exception as e:
         await state.clear()
         await msg.edit_text(f"❌ Xato: {e}")
@@ -1274,7 +1397,7 @@ async def save_mb_docx(message: Message, state: FSMContext, bot: Bot):
     await msg.edit_text(f"✅ {len(qs)} ta savol qoralama holatda yuklandi.")
 
 
-# ---------------- KITOB & MAVZU (MAVZULI) ----------------
+# ---------------- KITOB & MAVZU ----------------
 
 @router.message(F.text == "📖 Kitob qoʻshish")
 async def admin_add_book_start(message: Message):
@@ -1442,9 +1565,10 @@ async def ai_q_generate(message: Message, state: FSMContext):
     data = await state.get_data()
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow("SELECT t.title AS topic_title, COALESCE(b.title,'Psixologiya') AS book_title FROM topics t LEFT JOIN books b ON b.id=t.book_id WHERE t.id=$1", data["topic_id"])
-    msg = await message.answer("⏳ Gemini savollar tayyorlamoqda...")
+        rules = await get_ai_rules(conn)
+    msg = await message.answer("⏳ Gemini sizning koʻrsatmalaringiz asosida savollar tayyorlamoqda...")
     try:
-        qs = await generate_ai_questions(row["book_title"], row["topic_title"], int(raw), data.get("difficulty", "medium"))
+        qs = await generate_ai_questions(row["book_title"], row["topic_title"], int(raw), data.get("difficulty", "medium"), rules)
     except Exception as e:
         await state.clear()
         await msg.edit_text(f"❌ Xato: {e}")
@@ -1513,7 +1637,7 @@ async def manual_q_save(message: Message, state: FSMContext):
     await message.answer(f"✅ Qoʻshildi (ID:{q_id}).", reply_markup=admin_menu())
 
 
-# ---------------- SAVOLLAR BAZASI (MAVZULI) ----------------
+# ---------------- SAVOLLAR BAZASI ----------------
 
 @router.message(F.text == "📝 Savollar bazasi")
 async def list_questions_admin(message: Message):
