@@ -674,6 +674,7 @@ async def build_health_report(conn: asyncpg.Connection) -> str:
 
     res_total = await conn.fetchval("SELECT COUNT(*) FROM mock_resources")
     res_empty = await conn.fetchval("SELECT COUNT(*) FROM mock_resources WHERE LENGTH(TRIM(extracted_text)) < 200")
+    books_total = await conn.fetchval("SELECT COUNT(*) FROM books")
     books_no_file = await conn.fetchval("SELECT COUNT(*) FROM books WHERE file_id IS NULL OR TRIM(file_id)=''")
 
     warnings = []
@@ -692,18 +693,18 @@ async def build_health_report(conn: asyncpg.Connection) -> str:
     if not GEMINI_API_KEY:
         warnings.append("⚠️ GEMINI_API_KEY sozlanmagan.")
 
-    status_line = "🟢 **Holat: Sogʻlom**" if not warnings and db_ok else "🟡 **Ogohlantirishlar bor**"
+    status_line = "🟢 Holat: Sogʻlom" if not warnings and db_ok else "🟡 Ogohlantirishlar bor"
     warn_block = "\n".join(warnings) if warnings else "✅ Jiddiy nosozlik topilmadi."
 
     return (
-        f"🩺 **Bot salomatligi hisoboti**\n"
-        f"{status_line} | DB: `{'OK' if db_ok else 'ERR'}` | Xotira sessiyalari: `{len(active_sessions)}`\n\n"
-        f"🔗 **Referallar:** jami `{users_cnt}`, bogʻlangan `{ref_linked}`, kutilayotgan `{ref_unclaimed}`\n"
-        f"🎟 **Kredit & Sessiya:** jami kredit `{credits_sum}` (0-kredit: `{zero_credit_users}`), yakunlangan `{sess_finished}`, ochiq `{sess_in_prog}`\n"
-        f"🧩 **Mock baza (tasdiqlangan):** Mutax `{mb_spec}/35`, Standart `{mb_std}/5`, Ped `{mb_ped}/10` | Qoralama `{mb_draft}` | Buzilgan `{mb_broken}`\n"
-        f"📝 **Mavzuli qoralama:** `{q_draft}` ta\n"
-        f"🗂 **Manba & Kitob:** manba `{res_total}` (kam oʻqilgan `{res_empty}`), faylsiz kitob `{books_no_file}`\n\n"
-        f"**Nazorat xulosasi:**\n{warn_block}"
+        f"🩺 Bot salomatligi hisoboti\n"
+        f"{status_line} | DB: {'OK' if db_ok else 'ERR'} | Xotira sessiyalari: {len(active_sessions)}\n\n"
+        f"🔗 Referallar: jami {users_cnt}, bogʻlangan {ref_linked}, kutilayotgan {ref_unclaimed}\n"
+        f"🎟 Kredit & Sessiya: jami kredit {credits_sum} (0-kredit: {zero_credit_users}), yakunlangan {sess_finished}, ochiq {sess_in_prog}\n"
+        f"🧩 Mock baza (tasdiqlangan): Mutax {mb_spec}/35, Standart {mb_std}/5, Ped {mb_ped}/10 | Qoralama {mb_draft} | Buzilgan {mb_broken}\n"
+        f"📝 Mavzuli qoralama: {q_draft} ta\n"
+        f"🗂 Manba & Kitob: manba {res_total} (kam oʻqilgan {res_empty}), kitob {books_total} (faylsiz {books_no_file})\n\n"
+        f"Nazorat xulosasi:\n{warn_block}"
     )
 
 
@@ -733,7 +734,7 @@ async def cmd_start(message: Message, bot: Bot, state: FSMContext):
     if not subscribed:
         await send_sub_required(message)
         return
-    await message.answer("✨ Assalomu alaykum! **Rivojlanish Maktabi Test** botiga xush kelibsiz.", parse_mode="Markdown", reply_markup=main_menu(user.id))
+    await message.answer("✨ Assalomu alaykum! Rivojlanish Maktabi Test botiga xush kelibsiz.", reply_markup=main_menu(user.id))
 
 
 @router.callback_query(F.data == "check_sub")
@@ -753,7 +754,7 @@ async def cb_check_sub(call: CallbackQuery, bot: Bot):
 async def open_admin(message: Message, state: FSMContext):
     await state.clear()
     if is_admin(message.from_user.id):
-        await message.answer("🛠 **Admin boshqaruv paneli**", parse_mode="Markdown", reply_markup=admin_menu())
+        await message.answer("🛠 Admin boshqaruv paneli", reply_markup=admin_menu())
 
 
 @router.message(F.text == "⬅️ Oddiy menyu")
@@ -768,15 +769,16 @@ async def admin_stats(message: Message):
         return
     async with db_pool.acquire() as conn:
         users_cnt = await conn.fetchval("SELECT COUNT(*) FROM users")
+        books_cnt = await conn.fetchval("SELECT COUNT(*) FROM books")
         res_cnt = await conn.fetchval("SELECT COUNT(*) FROM mock_resources")
         spec_res = await conn.fetchval("SELECT COUNT(*) FROM mock_resources WHERE kind='spec'")
         mb_total = await conn.fetchval("SELECT COUNT(*) FROM mock_bank")
         mb_appr = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE is_approved=TRUE")
     await message.answer(
-        f"📈 **Statistika**\n👤 Foydalanuvchilar: {users_cnt}\n"
+        f"📈 Statistika\n👤 Foydalanuvchilar: {users_cnt}\n"
+        f"📚 Kitoblar (books): {books_cnt} ta\n"
         f"🗂 Mock manbalar: {res_cnt} ta (spetsifikatsiya: {spec_res})\n"
-        f"🧩 Mock baza: {mb_total} ta (tasdiqlangan: {mb_appr})",
-        parse_mode="Markdown",
+        f"🧩 Mock baza: {mb_total} ta (tasdiqlangan: {mb_appr})"
     )
 
 
@@ -788,7 +790,7 @@ async def admin_health(message: Message):
         return
     async with db_pool.acquire() as conn:
         report = await build_health_report(conn)
-    await message.answer(report, parse_mode="Markdown", reply_markup=health_kb())
+    await message.answer(report, reply_markup=health_kb())
 
 
 @router.callback_query(F.data == "health_refresh")
@@ -797,7 +799,7 @@ async def cb_health_refresh(call: CallbackQuery):
         return
     async with db_pool.acquire() as conn:
         report = await build_health_report(conn)
-    await call.message.edit_text(report, parse_mode="Markdown", reply_markup=health_kb())
+    await call.message.edit_text(report, reply_markup=health_kb())
     await call.answer("🔄 Yangilandi")
 
 
@@ -812,11 +814,11 @@ async def cb_health_ref(call: CallbackQuery):
     if not rows:
         await call.answer("Referal yozuvlari yoʻq.", show_alert=True)
         return
-    lines = ["🔗 **Oxirgi 10 ta referal ulanish:**"]
+    lines = ["🔗 Oxirgi 10 ta referal ulanish:"]
     for r in rows:
         st = "✅" if r["referral_claimed"] else "⏳"
-        lines.append(f"{st} `{r['user_id']}` <- `{r['referrer_id']}` (ref: {r['referral_count']})")
-    await call.message.answer("\n".join(lines), parse_mode="Markdown")
+        lines.append(f"{st} {r['user_id']} <- {r['referrer_id']} (ref: {r['referral_count']})")
+    await call.message.answer("\n".join(lines))
     await call.answer()
 
 
@@ -831,10 +833,10 @@ async def cb_health_credits(call: CallbackQuery):
     if not rows:
         await call.answer("Mock sessiyalar yoʻq.", show_alert=True)
         return
-    lines = ["🎟 **Oxirgi 10 ta mock sessiya:**"]
+    lines = ["🎟 Oxirgi 10 ta mock sessiya:"]
     for r in rows:
-        lines.append(f"#{r['id']} `{r['user_id']}` | `{r['status']}` | {r['score']}/{r['total_questions']}")
-    await call.message.answer("\n".join(lines), parse_mode="Markdown")
+        lines.append(f"#{r['id']} {r['user_id']} | {r['status']} | {r['score']}/{r['total_questions']}")
+    await call.message.answer("\n".join(lines))
     await call.answer()
 
 
@@ -849,7 +851,7 @@ async def cb_health_books(call: CallbackQuery):
     if not rows:
         await call.answer("Manbalar yoʻq.", show_alert=True)
         return
-    lines = ["📚 **Mock manbalar oʻqilish auditi:**"]
+    lines = ["📚 Mock manbalar oʻqilish auditi:"]
     for r in rows:
         mark = "✅" if (r["tlen"] or 0) >= 200 else "⚠️"
         lines.append(f"{mark} #{r['id']} [{r['kind']}] {r['title']} — {r['tlen'] or 0} belgi")
@@ -864,8 +866,7 @@ async def mock_resources_menu(message: Message):
     if not is_admin(message.from_user.id):
         return
     await message.answer(
-        "🗂 **Mock test manbalari**\nAvval spetsifikatsiya (xarita), keyin mutaxassislik, kasb standarti va pedagogik mahorat kitoblarini yuklang.",
-        parse_mode="Markdown",
+        "🗂 Mock test manbalari\nAvval spetsifikatsiya (xarita), keyin mutaxassislik, kasb standarti va pedagogik mahorat kitoblarini yuklang.",
         reply_markup=mock_resources_kb(),
     )
 
@@ -877,7 +878,7 @@ async def cb_res_add(call: CallbackQuery, state: FSMContext):
     kind = call.data.split(":")[1]
     await state.update_data(res_kind=kind)
     await state.set_state(AdminStates.waiting_resource_file)
-    await call.message.edit_text(f"📎 `{kind}` uchun **PDF yoki DOCX** fayl yuboring (yoki matnli izoh):")
+    await call.message.edit_text(f"📎 {kind} uchun PDF yoki DOCX fayl yuboring (yoki matnli izoh):")
     await call.answer()
 
 
@@ -917,8 +918,7 @@ async def save_mock_resource(message: Message, state: FSMContext, bot: Bot):
     await state.clear()
     warn = "\n⚠️ Matn juda kam/boʻsh oʻqildi (rasmli PDF boʻlishi mumkin)." if len(extracted.strip()) < 200 else ""
     await message.answer(
-        f"✅ Manba saqlandi (`{kind}`, ID: `{res_id}`): **{title}**\nOʻqilgan matn: {len(extracted)} belgi.{warn}",
-        parse_mode="Markdown",
+        f"✅ Manba saqlandi ({kind}, ID: {res_id}): {title}\nOʻqilgan matn: {len(extracted)} belgi.{warn}",
         reply_markup=admin_menu(),
     )
 
@@ -937,8 +937,7 @@ async def cb_res_list(call: CallbackQuery):
     await call.answer()
     for r in rows:
         await call.message.answer(
-            f"#{r['id']} | `{r['kind']}` | **{r['title']}** ({r['txt_len']} belgi)",
-            parse_mode="Markdown",
+            f"#{r['id']} | {r['kind']} | {r['title']} ({r['txt_len']} belgi)",
             reply_markup=resource_delete_kb(r["id"]),
         )
 
@@ -968,7 +967,7 @@ async def cb_res_del_yes(call: CallbackQuery):
     res_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
         title = await conn.fetchval("DELETE FROM mock_resources WHERE id=$1 RETURNING title", res_id)
-    await call.message.edit_text(f"🗑 Manba oʻchirildi: **{title or res_id}**", parse_mode="Markdown")
+    await call.message.edit_text(f"🗑 Manba oʻchirildi: {title or res_id}")
     await call.answer()
 
 
@@ -979,8 +978,7 @@ async def mock_bank_menu(message: Message):
     if not is_admin(message.from_user.id):
         return
     await message.answer(
-        "🧩 **Mock umumiy bazasi** — AI (manba + format), Qoʻlda, DOCX va boshqaruv:",
-        parse_mode="Markdown",
+        "🧩 Mock umumiy bazasi — AI (manba + format), Qoʻlda, DOCX va boshqaruv:",
         reply_markup=mock_admin_kb(),
     )
 
@@ -998,7 +996,7 @@ async def cb_mb_stats(call: CallbackQuery):
 @router.callback_query(F.data.startswith("mb_purge_ask:"))
 async def cb_mb_purge_ask(call: CallbackQuery):
     target = call.data.split(":")[1]
-    await call.message.edit_text(f"⚠️ `{target}` mock savollar oʻchirilsinmi?", parse_mode="Markdown", reply_markup=mock_purge_confirm_kb(target))
+    await call.message.edit_text(f"⚠️ {target} mock savollar oʻchirilsinmi?", reply_markup=mock_purge_confirm_kb(target))
     await call.answer()
 
 
@@ -1020,7 +1018,7 @@ async def cb_mb_purge_yes(call: CallbackQuery):
             else:
                 deleted = await conn.fetchval("WITH d AS (DELETE FROM mock_bank RETURNING 1) SELECT COUNT(*) FROM d")
                 await conn.execute("DELETE FROM user_mock_seen_questions")
-    await call.message.edit_text(f"🗑 Oʻchirildi: **{deleted} ta**", parse_mode="Markdown", reply_markup=mock_admin_kb())
+    await call.message.edit_text(f"🗑 Oʻchirildi: {deleted} ta", reply_markup=mock_admin_kb())
     await call.answer()
 
 
@@ -1039,9 +1037,8 @@ async def cb_mb_list(call: CallbackQuery):
     for r in rows:
         st = "✅" if r["is_approved"] else "⏳"
         await call.message.answer(
-            f"MOCK #{r['id']} | {st} | `{r['category']}` | `{r['format_type']}` | `{r['source']}`\n"
-            f"**{r['question_text']}**\nA) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\nJavob: **{r['correct_option']}**",
-            parse_mode="Markdown",
+            f"MOCK #{r['id']} | {st} | {r['category']} | {r['format_type']} | {r['source']}\n"
+            f"{r['question_text']}\nA) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\nJavob: {r['correct_option']}",
             reply_markup=mock_question_manage_kb(r["id"], r["is_approved"]),
         )
     await call.message.answer(
@@ -1191,7 +1188,7 @@ async def save_mb_ai_count(message: Message, state: FSMContext):
         qs = await generate_mock_ai_questions(cat, fmt, diff, int(raw), spec_text, src_text)
     except Exception as e:
         await state.clear()
-        await msg.edit_text(f"❌ Xato: `{e}`", parse_mode="Markdown")
+        await msg.edit_text(f"❌ Xato: {e}")
         return
 
     async with db_pool.acquire() as conn:
@@ -1202,9 +1199,8 @@ async def save_mb_ai_count(message: Message, state: FSMContext):
             )
     await state.clear()
     await msg.edit_text(
-        f"✅ {len(qs)} ta AI mock savol **qoralama** holatda qoʻshildi (`{cat}`, `{MOCK_FORMAT_LABELS.get(fmt, fmt)}`).\n"
-        "📋 Mock savollarni koʻrish orqali tekshirib tasdiqlang.",
-        parse_mode="Markdown",
+        f"✅ {len(qs)} ta AI mock savol qoralama holatda qoʻshildi ({cat}, {MOCK_FORMAT_LABELS.get(fmt, fmt)}).\n"
+        "📋 Mock savollarni koʻrish orqali tekshirib tasdiqlang."
     )
 
 
@@ -1218,7 +1214,7 @@ async def cb_mb_man_cat(call: CallbackQuery):
 async def cb_mb_mc(call: CallbackQuery, state: FSMContext):
     await state.update_data(mb_cat=call.data.split(":")[1])
     await state.set_state(AdminStates.waiting_mock_manual_text)
-    await call.message.edit_text("✍️ Savolni `A)–D)` va `Javob: B` formatida yuboring:", parse_mode="Markdown")
+    await call.message.edit_text("✍️ Savolni A)–D) va Javob: B formatida yuboring:")
     await call.answer()
 
 
@@ -1240,7 +1236,7 @@ async def save_mb_manual(message: Message, state: FSMContext):
 
 @router.callback_query(F.data == "mb_docx_cat")
 async def cb_mb_docx_cat(call: CallbackQuery):
-    await call.message.edit_text("📄 `.docx` fayl qaysi mock kategoriyaga tushsin?", reply_markup=mock_category_kb("mb_dc"))
+    await call.message.edit_text("📄 .docx fayl qaysi mock kategoriyaga tushsin?", reply_markup=mock_category_kb("mb_dc"))
     await call.answer()
 
 
@@ -1248,14 +1244,14 @@ async def cb_mb_docx_cat(call: CallbackQuery):
 async def cb_mb_dc(call: CallbackQuery, state: FSMContext):
     await state.update_data(mb_cat=call.data.split(":")[1])
     await state.set_state(AdminStates.waiting_mock_docx)
-    await call.message.edit_text("📄 Endi `.docx` faylni yuboring (qoralama sifatida yuklanadi):")
+    await call.message.edit_text("📄 Endi .docx faylni yuboring (qoralama sifatida yuklanadi):")
     await call.answer()
 
 
 @router.message(AdminStates.waiting_mock_docx)
 async def save_mb_docx(message: Message, state: FSMContext, bot: Bot):
     if not message.document or not (message.document.file_name or "").lower().endswith(".docx"):
-        await message.answer("❗ Faqat `.docx` fayl yuklang.")
+        await message.answer("❗ Faqat .docx fayl yuklang.")
         return
     msg = await message.answer("⏳ Word fayl oʻqilmoqda...")
     f = await bot.get_file(message.document.file_id)
@@ -1274,7 +1270,7 @@ async def save_mb_docx(message: Message, state: FSMContext, bot: Bot):
                     cat, q["question_text"], q["option_a"], q["option_b"], q["option_c"], q["option_d"], q["correct_option"],
                 )
     await state.clear()
-    await msg.edit_text(f"✅ {len(qs)} ta savol **qoralama** holatda yuklandi.", parse_mode="Markdown")
+    await msg.edit_text(f"✅ {len(qs)} ta savol qoralama holatda yuklandi.")
 
 
 # ---------------- KITOB & MAVZU (MAVZULI) ----------------
@@ -1314,7 +1310,7 @@ async def admin_add_book_save(message: Message, state: FSMContext):
     async with db_pool.acquire() as conn:
         b_id = await conn.fetchval("INSERT INTO books (direction_id, title, file_id, file_name) VALUES ($1,$2,$3,$4) RETURNING id", dir_id, title, file_id, file_name)
     await state.clear()
-    await message.answer(f"✅ Kitob saqlandi: **{title}** (`{b_id}`)", parse_mode="Markdown", reply_markup=admin_menu())
+    await message.answer(f"✅ Kitob saqlandi: {title} ({b_id})", reply_markup=admin_menu())
 
 
 @router.message(F.text == "📌 Mavzu qoʻshish")
@@ -1344,7 +1340,7 @@ async def admin_add_topic_save(message: Message, state: FSMContext):
     async with db_pool.acquire() as conn:
         t_id = await conn.fetchval("INSERT INTO topics (book_id, title) VALUES ($1,$2) RETURNING id", b_id, title)
     await state.clear()
-    await message.answer(f"✅ Mavzu qoʻshildi: **{title}** (`{t_id}`)", parse_mode="Markdown", reply_markup=admin_menu())
+    await message.answer(f"✅ Mavzu qoʻshildi: {title} ({t_id})", reply_markup=admin_menu())
 
 
 @router.message(F.text == "📚 Kitoblarim")
@@ -1352,9 +1348,19 @@ async def admin_list_books(message: Message):
     if not is_admin(message.from_user.id):
         return
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch("SELECT b.id, b.title, COALESCE(d.title,'Boshqa') AS dir_title FROM books b LEFT JOIN directions d ON d.id=b.direction_id ORDER BY b.id DESC LIMIT 20")
+        rows = await conn.fetch(
+            "SELECT b.id, b.title, COALESCE(d.title,'Boshqa') AS dir_title "
+            "FROM books b LEFT JOIN directions d ON d.id=b.direction_id "
+            "ORDER BY b.id DESC LIMIT 20"
+        )
+    if not rows:
+        await message.answer("📭 books jadvalida kitob topilmadi.")
+        return
     for r in rows:
-        await message.answer(f"`{r['id']}` | 🧭 {r['dir_title']} | **{r['title']}**", parse_mode="Markdown", reply_markup=book_delete_kb(r["id"]))
+        await message.answer(
+            f"{r['id']} | 🧭 {r['dir_title']} | {r['title']}",
+            reply_markup=book_delete_kb(r["id"]),
+        )
 
 
 @router.callback_query(F.data.startswith("del_book_ask:"))
@@ -1374,7 +1380,7 @@ async def cb_del_book_yes(call: CallbackQuery):
     b_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
         title = await conn.fetchval("DELETE FROM books WHERE id=$1 RETURNING title", b_id)
-    await call.message.edit_text(f"🗑 Oʻchirildi: **{title}**", parse_mode="Markdown")
+    await call.message.edit_text(f"🗑 Oʻchirildi: {title or b_id}")
     await call.answer()
 
 
@@ -1440,7 +1446,7 @@ async def ai_q_generate(message: Message, state: FSMContext):
         qs = await generate_ai_questions(row["book_title"], row["topic_title"], int(raw), data.get("difficulty", "medium"))
     except Exception as e:
         await state.clear()
-        await msg.edit_text(f"❌ Xato: `{e}`", parse_mode="Markdown")
+        await msg.edit_text(f"❌ Xato: {e}")
         return
     async with db_pool.acquire() as conn:
         for q in qs:
@@ -1487,7 +1493,7 @@ async def cb_mq_book(call: CallbackQuery):
 async def cb_mq_topic(call: CallbackQuery, state: FSMContext):
     await state.update_data(topic_id=int(call.data.split(":")[1]))
     await state.set_state(AdminStates.waiting_manual_q_text)
-    await call.message.edit_text("✍️ Savolni `A)–D)` va `Javob: B` formatida yuboring:", parse_mode="Markdown")
+    await call.message.edit_text("✍️ Savolni A)–D) va Javob: B formatida yuboring:")
     await call.answer()
 
 
@@ -1503,7 +1509,7 @@ async def manual_q_save(message: Message, state: FSMContext):
             t_id, parsed["question_text"], parsed["option_a"], parsed["option_b"], parsed["option_c"], parsed["option_d"], parsed["correct_option"],
         )
     await state.clear()
-    await message.answer(f"✅ Qoʻshildi (`{q_id}`).", parse_mode="Markdown", reply_markup=admin_menu())
+    await message.answer(f"✅ Qoʻshildi ({q_id}).", reply_markup=admin_menu())
 
 
 # ---------------- SAVOLLAR BAZASI (MAVZULI) ----------------
@@ -1514,11 +1520,13 @@ async def list_questions_admin(message: Message):
         return
     async with db_pool.acquire() as conn:
         rows = await conn.fetch("SELECT q.id, q.question_text, q.option_a, q.option_b, q.option_c, q.option_d, q.correct_option, q.is_approved, COALESCE(t.title,'Mavzusiz') AS topic_title FROM questions q LEFT JOIN topics t ON t.id=q.topic_id ORDER BY q.is_approved ASC, q.id DESC LIMIT 10")
+    if not rows:
+        await message.answer("📭 Savollar bazasi boʻsh.")
+        return
     for r in rows:
         st = "✅" if r["is_approved"] else "⏳"
         await message.answer(
-            f"`{r['id']}` {st} 📌 {r['topic_title']}\n**{r['question_text']}**\nA) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\nJavob: **{r['correct_option']}**",
-            parse_mode="Markdown",
+            f"{r['id']} {st} 📌 {r['topic_title']}\n{r['question_text']}\nA) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\nJavob: {r['correct_option']}",
             reply_markup=question_manage_kb(r["id"], r["is_approved"]),
         )
 
@@ -1537,7 +1545,7 @@ async def cb_q_del(call: CallbackQuery):
     q_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
         await conn.execute("DELETE FROM questions WHERE id=$1", q_id)
-    await call.message.edit_text(f"🗑 Oʻchirildi `{q_id}`.", parse_mode="Markdown")
+    await call.message.edit_text(f"🗑 Oʻchirildi {q_id}.")
     await call.answer()
 
 
@@ -1604,7 +1612,7 @@ async def save_edit_q_answer(message: Message, state: FSMContext):
 async def admin_credit_start(message: Message, state: FSMContext):
     if is_admin(message.from_user.id):
         await state.set_state(AdminStates.waiting_credit_input)
-        await message.answer("🎟 `user_id kredit_soni`", parse_mode="Markdown")
+        await message.answer("🎟 user_id kredit_soni")
 
 
 @router.message(AdminStates.waiting_credit_input)
@@ -1690,12 +1698,12 @@ async def cb_direction_books(call: CallbackQuery):
         books = await conn.fetch("SELECT id, title FROM books WHERE direction_id=$1 OR ($2 AND direction_id IS NULL) ORDER BY id", dir_id, bool(d_row and d_row["sort_order"] == 99))
     if not books:
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Yoʻnalishlar", callback_data="back_dirs")]])
-        await call.message.edit_text(f"🧭 **{d_row['title']}** — kitob yoʻq.", parse_mode="Markdown", reply_markup=kb)
+        await call.message.edit_text(f"🧭 {d_row['title']} — kitob yoʻq.", reply_markup=kb)
         await call.answer()
         return
     rows = [[InlineKeyboardButton(text=f"📚 {b['title']}", callback_data=f"book:{b['id']}:{dir_id}")] for b in books]
     rows.append([InlineKeyboardButton(text="⬅️ Yoʻnalishlar", callback_data="back_dirs")])
-    await call.message.edit_text(f"🧭 **{d_row['title']}** — kitob:", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.message.edit_text(f"🧭 {d_row['title']} — kitob:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
 
 
@@ -1708,12 +1716,12 @@ async def cb_book_topics(call: CallbackQuery):
         topics = await conn.fetch("SELECT id, title FROM topics WHERE book_id=$1 ORDER BY id", b_id)
     if not topics:
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Kitoblar", callback_data=f"dir:{d_id}")]])
-        await call.message.edit_text(f"📚 **{b_title}** — mavzu yoʻq.", parse_mode="Markdown", reply_markup=kb)
+        await call.message.edit_text(f"📚 {b_title} — mavzu yoʻq.", reply_markup=kb)
         await call.answer()
         return
     rows = [[InlineKeyboardButton(text=f"📌 {t['title']}", callback_data=f"start_topic:{t['id']}")] for t in topics]
     rows.append([InlineKeyboardButton(text="⬅️ Kitoblar", callback_data=f"dir:{d_id}")])
-    await call.message.edit_text(f"📚 **{b_title}** — mavzu:", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.message.edit_text(f"📚 {b_title} — mavzu:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
 
 
@@ -1731,8 +1739,8 @@ async def finish_session_and_report(message: Message, user_id: int, sess: dict, 
                 for qid in seen_ids:
                     await conn.execute("INSERT INTO user_mock_seen_questions (user_id, mock_question_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", user_id, qid)
     active_sessions.pop(user_id, None)
-    summary = f"🏁 Test yakunlandi!\n✅ Toʻgʻri javoblar: **{score} / {total}** ({percent}%)"
-    await (message.edit_text(summary, parse_mode="Markdown") if edit else message.answer(summary, parse_mode="Markdown"))
+    summary = f"🏁 Test yakunlandi!\n✅ Toʻgʻri javoblar: {score} / {total} ({percent}%)"
+    await (message.edit_text(summary) if edit else message.answer(summary))
     if sess["mode"] == "mock" and answers_log:
         lines = ["📋 Javoblar roʻyxati:"]
         for i, item in enumerate(answers_log, 1):
@@ -1804,7 +1812,7 @@ async def start_mock_test(message: Message, bot: Bot):
                 return
             session_id = await conn.fetchval("INSERT INTO mock_sessions (user_id, total_questions, status) VALUES ($1,$2,'in_progress') RETURNING id", user_id, len(combined))
     active_sessions[user_id] = {"mode": "mock", "session_id": session_id, "expires_at": datetime.utcnow() + timedelta(minutes=75), "questions": combined, "index": 0, "score": 0, "answers": []}
-    await message.answer(f"📝 Mock test boshlandi! Yangi savollar: **{len(combined)} ta** | Vaqt: **75 daqiqa** | Qolgan kredit: **{updated['mock_credits']}**", parse_mode="Markdown")
+    await message.answer(f"📝 Mock test boshlandi! Yangi savollar: {len(combined)} ta | Vaqt: 75 daqiqa | Qolgan kredit: {updated['mock_credits']}")
     await send_question(message, user_id, edit=False)
 
 
