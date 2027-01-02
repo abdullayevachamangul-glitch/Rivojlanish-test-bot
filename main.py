@@ -852,9 +852,9 @@ async def cb_health_books(call: CallbackQuery):
         await call.answer("Manbalar yoʻq.", show_alert=True)
         return
     lines = ["📚 Mock manbalar oʻqilish auditi:"]
-    for r in rows:
+    for idx, r in enumerate(rows, 1):
         mark = "✅" if (r["tlen"] or 0) >= 200 else "⚠️"
-        lines.append(f"{mark} #{r['id']} [{r['kind']}] {r['title']} — {r['tlen'] or 0} belgi")
+        lines.append(f"{idx}. {mark} [ID:{r['id']}] [{r['kind']}] {r['title']} — {r['tlen'] or 0} belgi")
     await call.message.answer("\n".join(lines))
     await call.answer()
 
@@ -935,9 +935,9 @@ async def cb_res_list(call: CallbackQuery):
         await call.answer("📭 Hali manba yuklanmagan.", show_alert=True)
         return
     await call.answer()
-    for r in rows:
+    for idx, r in enumerate(rows, 1):
         await call.message.answer(
-            f"#{r['id']} | {r['kind']} | {r['title']} ({r['txt_len']} belgi)",
+            f"{idx}. [ID:{r['id']}] | {r['kind']} | {r['title']} ({r['txt_len']} belgi)",
             reply_markup=resource_delete_kb(r["id"]),
         )
 
@@ -1034,10 +1034,11 @@ async def cb_mb_list(call: CallbackQuery):
         await call.answer("📭 Boshqa mock savol yoʻq.", show_alert=True)
         return
     await call.answer()
-    for r in rows:
+    for idx, r in enumerate(rows, 1):
+        num = offset + idx
         st = "✅" if r["is_approved"] else "⏳"
         await call.message.answer(
-            f"MOCK #{r['id']} | {st} | {r['category']} | {r['format_type']} | {r['source']}\n"
+            f"{num}. (ID:{r['id']}) {st} | {r['category']} | {r['format_type']} | {r['source']}\n"
             f"{r['question_text']}\nA) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\nJavob: {r['correct_option']}",
             reply_markup=mock_question_manage_kb(r["id"], r["is_approved"]),
         )
@@ -1072,7 +1073,7 @@ async def cb_mq_del(call: CallbackQuery):
     q_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
         await conn.execute("DELETE FROM mock_bank WHERE id=$1", q_id)
-    await call.message.edit_text(f"🗑 Mock savol #{q_id} oʻchirildi.")
+    await call.message.edit_text(f"🗑 Mock savol (ID:{q_id}) oʻchirildi.")
     await call.answer()
 
 
@@ -1090,7 +1091,7 @@ async def save_mq_edit_text(message: Message, state: FSMContext):
     async with db_pool.acquire() as conn:
         await conn.execute("UPDATE mock_bank SET question_text=$1 WHERE id=$2", (message.text or "").strip(), q_id)
     await state.clear()
-    await message.answer(f"✅ #{q_id} matni yangilandi.", reply_markup=admin_menu())
+    await message.answer(f"✅ ID:{q_id} matni yangilandi.", reply_markup=admin_menu())
 
 
 @router.callback_query(F.data.startswith("mq_edit_opt:"))
@@ -1110,7 +1111,7 @@ async def save_mq_edit_options(message: Message, state: FSMContext):
     async with db_pool.acquire() as conn:
         await conn.execute("UPDATE mock_bank SET option_a=$1,option_b=$2,option_c=$3,option_d=$4 WHERE id=$5", lines[0], lines[1], lines[2], lines[3], q_id)
     await state.clear()
-    await message.answer(f"✅ #{q_id} variantlari yangilandi.", reply_markup=admin_menu())
+    await message.answer(f"✅ ID:{q_id} variantlari yangilandi.", reply_markup=admin_menu())
 
 
 @router.callback_query(F.data.startswith("mq_edit_ans:"))
@@ -1130,7 +1131,7 @@ async def save_mq_edit_answer(message: Message, state: FSMContext):
     async with db_pool.acquire() as conn:
         await conn.execute("UPDATE mock_bank SET correct_option=$1 WHERE id=$2", ans, q_id)
     await state.clear()
-    await message.answer(f"✅ #{q_id} javobi -> {ans}.", reply_markup=admin_menu())
+    await message.answer(f"✅ ID:{q_id} javobi -> {ans}.", reply_markup=admin_menu())
 
 
 @router.callback_query(F.data == "mb_ai_cat")
@@ -1319,7 +1320,7 @@ async def admin_add_topic_start(message: Message):
         return
     async with db_pool.acquire() as conn:
         books = await conn.fetch("SELECT id, title FROM books ORDER BY id DESC LIMIT 20")
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"{b['id']}. {b['title'][:40]}", callback_data=f"adm_book:{b['id']}")] for b in books])
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"{i}. {b['title'][:40]}", callback_data=f"adm_book:{b['id']}")] for i, b in enumerate(books, 1)])
     await message.answer("📚 Kitobni tanlang:", reply_markup=kb)
 
 
@@ -1356,9 +1357,9 @@ async def admin_list_books(message: Message):
     if not rows:
         await message.answer("📭 books jadvalida kitob topilmadi.")
         return
-    for r in rows:
+    for idx, r in enumerate(rows, 1):
         await message.answer(
-            f"{r['id']} | 🧭 {r['dir_title']} | {r['title']}",
+            f"{idx}. [ID:{r['id']}] | 🧭 {r['dir_title']} | {r['title']}",
             reply_markup=book_delete_kb(r["id"]),
         )
 
@@ -1509,7 +1510,7 @@ async def manual_q_save(message: Message, state: FSMContext):
             t_id, parsed["question_text"], parsed["option_a"], parsed["option_b"], parsed["option_c"], parsed["option_d"], parsed["correct_option"],
         )
     await state.clear()
-    await message.answer(f"✅ Qoʻshildi ({q_id}).", reply_markup=admin_menu())
+    await message.answer(f"✅ Qoʻshildi (ID:{q_id}).", reply_markup=admin_menu())
 
 
 # ---------------- SAVOLLAR BAZASI (MAVZULI) ----------------
@@ -1519,14 +1520,19 @@ async def list_questions_admin(message: Message):
     if not is_admin(message.from_user.id):
         return
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch("SELECT q.id, q.question_text, q.option_a, q.option_b, q.option_c, q.option_d, q.correct_option, q.is_approved, COALESCE(t.title,'Mavzusiz') AS topic_title FROM questions q LEFT JOIN topics t ON t.id=q.topic_id ORDER BY q.is_approved ASC, q.id DESC LIMIT 10")
+        rows = await conn.fetch(
+            "SELECT q.id, q.question_text, q.option_a, q.option_b, q.option_c, q.option_d, q.correct_option, q.is_approved, "
+            "COALESCE(t.title,'Mavzusiz') AS topic_title "
+            "FROM questions q LEFT JOIN topics t ON t.id=q.topic_id "
+            "ORDER BY q.is_approved ASC, q.id ASC LIMIT 10"
+        )
     if not rows:
         await message.answer("📭 Savollar bazasi boʻsh.")
         return
-    for r in rows:
+    for idx, r in enumerate(rows, 1):
         st = "✅" if r["is_approved"] else "⏳"
         await message.answer(
-            f"{r['id']} {st} 📌 {r['topic_title']}\n{r['question_text']}\nA) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\nJavob: {r['correct_option']}",
+            f"{idx}. {st} 📌 {r['topic_title']} (ID:{r['id']})\n{r['question_text']}\nA) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\nJavob: {r['correct_option']}",
             reply_markup=question_manage_kb(r["id"], r["is_approved"]),
         )
 
@@ -1545,7 +1551,7 @@ async def cb_q_del(call: CallbackQuery):
     q_id = int(call.data.split(":")[1])
     async with db_pool.acquire() as conn:
         await conn.execute("DELETE FROM questions WHERE id=$1", q_id)
-    await call.message.edit_text(f"🗑 Oʻchirildi {q_id}.")
+    await call.message.edit_text(f"🗑 Oʻchirildi (ID:{q_id}).")
     await call.answer()
 
 
