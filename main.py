@@ -154,7 +154,6 @@ async def init_db(pool: asyncpg.Pool):
                 is_approved BOOLEAN DEFAULT FALSE
             );
 
-            -- MOCK MANBALAR: spec | specialty | standard | pedagogy
             CREATE TABLE IF NOT EXISTS mock_resources (
                 id SERIAL PRIMARY KEY,
                 kind TEXT NOT NULL,
@@ -165,7 +164,6 @@ async def init_db(pool: asyncpg.Pool):
                 created_at TIMESTAMP DEFAULT NOW()
             );
 
-            -- ALOHIDA UMUMIY MOCK BAZA
             CREATE TABLE IF NOT EXISTS mock_bank (
                 id SERIAL PRIMARY KEY,
                 category TEXT NOT NULL DEFAULT 'specialty',
@@ -182,7 +180,6 @@ async def init_db(pool: asyncpg.Pool):
             );
             ALTER TABLE mock_bank ADD COLUMN IF NOT EXISTS format_type TEXT NOT NULL DEFAULT 'mixed';
 
-            -- Foydalanuvchi oldin yechgan mock savollar
             CREATE TABLE IF NOT EXISTS user_mock_seen_questions (
                 user_id BIGINT REFERENCES users(user_id) ON DELETE CASCADE,
                 mock_question_id BIGINT REFERENCES mock_bank(id) ON DELETE CASCADE,
@@ -236,8 +233,8 @@ def main_menu(user_id: int | None = None) -> ReplyKeyboardMarkup:
 def admin_menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="📈 Statistika"), KeyboardButton(text="🧩 Mock baza (AI/Qoʻlda/DOCX)")],
-            [KeyboardButton(text="🗂 Mock manbalar (Spets. & Kitob)")],
+            [KeyboardButton(text="📈 Statistika"), KeyboardButton(text="🩺 Bot salomatligi")],
+            [KeyboardButton(text="🧩 Mock baza (AI/Qoʻlda/DOCX)"), KeyboardButton(text="🗂 Mock manbalar (Spets. & Kitob)")],
             [KeyboardButton(text="📖 Kitob qoʻshish"), KeyboardButton(text="📌 Mavzu qoʻshish")],
             [KeyboardButton(text="📚 Kitoblarim"), KeyboardButton(text="🤖 AI savol yaratish")],
             [KeyboardButton(text="✍️ Qoʻlda savol qoʻshish"), KeyboardButton(text="📝 Savollar bazasi")],
@@ -245,6 +242,17 @@ def admin_menu() -> ReplyKeyboardMarkup:
             [KeyboardButton(text="⬅️ Oddiy menyu")],
         ],
         resize_keyboard=True,
+    )
+
+
+def health_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Qayta tekshirish", callback_data="health_refresh")],
+            [InlineKeyboardButton(text="🔗 Referal auditi", callback_data="health_ref")],
+            [InlineKeyboardButton(text="🎟 Kredit & Sessiya auditi", callback_data="health_credits")],
+            [InlineKeyboardButton(text="📚 Kitob & Manba auditi", callback_data="health_books")],
+        ]
     )
 
 
@@ -410,11 +418,20 @@ async def claim_referral_if_eligible(conn: asyncpg.Connection, user_id: int) -> 
         if not row or row["referral_claimed"] or not row["referrer_id"]:
             return False
         ref_id = row["referrer_id"]
+        if ref_id == user_id:
+            await conn.execute("UPDATE users SET referrer_id=NULL, referral_claimed=TRUE WHERE user_id=$1", user_id)
+            return False
         ref_row = await conn.fetchrow(
             "SELECT user_id, referral_count FROM users WHERE user_id = $1 FOR UPDATE",
             ref_id,
         )
         if not ref_row:
+            return False
+        claimed = await conn.fetchval(
+            "UPDATE users SET referral_claimed=TRUE WHERE user_id=$1 AND referral_claimed=FALSE RETURNING user_id",
+            user_id,
+        )
+        if not claimed:
             return False
         new_count = ref_row["referral_count"] + 1
         grant_credit = 1 if new_count % REFERRALS_FOR_MOCK_CREDIT == 0 else 0
@@ -422,7 +439,6 @@ async def claim_referral_if_eligible(conn: asyncpg.Connection, user_id: int) -> 
             "UPDATE users SET referral_count=$1, mock_credits=mock_credits+$2 WHERE user_id=$3",
             new_count, grant_credit, ref_id,
         )
-        await conn.execute("UPDATE users SET referral_claimed=TRUE WHERE user_id=$1", user_id)
         return True
 
 
@@ -630,6 +646,67 @@ async def generate_mock_ai_feedback(answers_log: list[dict], score: int, total: 
     return (response.text or "").strip() or "Tahlil tayyorlab boʻlmadi."
 
 
+async def build_health_report(conn: asyncpg.Connection) -> str:
+    db_ok = True
+    try:
+        await conn.fetchval("SELECT 1")
+    except Exception:
+        db_ok = False
+
+    users_cnt = await conn.fetchval("SELECT COUNT(*) FROM users")
+    ref_linked = await conn.fetchval("SELECT COUNT(*) FROM users WHERE referrer_id IS NOT NULL")
+    ref_unclaimed = await conn.fetchval("SELECT COUNT(*) FROM users WHERE referrer_id IS NOT NULL AND referral_claimed = FALSE")
+    ref_self = await conn.fetchval("SELECT COUNT(*) FROM users WHERE referrer_id = user_id")
+
+    credits_sum = await conn.fetchval("SELECT COALESCE(SUM(mock_credits), 0) FROM users")
+    zero_credit_users = await conn.fetchval("SELECT COUNT(*) FROM users WHERE mock_credits = 0")
+    sess_in_prog = await conn.fetchval("SELECT COUNT(*) FROM mock_sessions WHERE status = 'in_progress'")
+    sess_finished = await conn.fetchval("SELECT COUNT(*) FROM mock_sessions WHERE status = 'finished'")
+
+    mb_spec = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE category='specialty' AND is_approved=TRUE")
+    mb_std = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE category='standard' AND is_approved=TRUE")
+    mb_ped = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE category='pedagogy' AND is_approved=TRUE")
+    mb_draft = await conn.fetchval("SELECT COUNT(*) FROM mock_bank WHERE is_approved=FALSE")
+    mb_broken = await conn.fetchval(
+        "SELECT COUNT(*) FROM mock_bank WHERE TRIM(question_text)='' OR TRIM(option_a)='' OR TRIM(option_b)='' OR TRIM(option_c)='' OR TRIM(option_d)='' OR correct_option NOT IN ('A','B','C','D')"
+    )
+    q_draft = await conn.fetchval("SELECT COUNT(*) FROM questions WHERE is_approved=FALSE")
+
+    res_total = await conn.fetchval("SELECT COUNT(*) FROM mock_resources")
+    res_empty = await conn.fetchval("SELECT COUNT(*) FROM mock_resources WHERE LENGTH(TRIM(extracted_text)) < 200")
+    books_no_file = await conn.fetchval("SELECT COUNT(*) FROM books WHERE file_id IS NULL OR TRIM(file_id)=''")
+
+    warnings = []
+    if ref_unclaimed > 0:
+        warnings.append(f"⚠️ {ref_unclaimed} ta referal hali tasdiqlanmagan (obuna kutmoqda).")
+    if ref_self > 0:
+        warnings.append(f"❗ {ref_self} ta oʻzini-oʻzi referal qilish holati.")
+    if sess_in_prog > 0:
+        warnings.append(f"⚠️ {sess_in_prog} ta tugallanmagan mock sessiya bor.")
+    if mb_spec < 35 or mb_std < 5 or mb_ped < 10:
+        warnings.append("⚠️ 50 talik mock uchun tasdiqlangan savollar yetarli emas (35/5/10).")
+    if mb_broken > 0:
+        warnings.append(f"❗ {mb_broken} ta buzilgan mock savol aniqlandi.")
+    if res_empty > 0:
+        warnings.append(f"⚠️ {res_empty} ta mock manba matni boʻsh/kam oʻqilgan (rasmli PDF boʻlishi mumkin).")
+    if not GEMINI_API_KEY:
+        warnings.append("⚠️ GEMINI_API_KEY sozlanmagan.")
+
+    status_line = "🟢 **Holat: Sogʻlom**" if not warnings and db_ok else "🟡 **Ogohlantirishlar bor**"
+    warn_block = "\n".join(warnings) if warnings else "✅ Jiddiy nosozlik topilmadi."
+
+    return (
+        f"🩺 **Bot salomatligi hisoboti**\n"
+        f"{status_line} | DB: `{'OK' if db_ok else 'ERR'}` | Xotira sessiyalari: `{len(active_sessions)}`\n\n"
+        f"🔗 **Referallar:** jami `{users_cnt}`, bogʻlangan `{ref_linked}`, kutilayotgan `{ref_unclaimed}`\n"
+        f"🎟 **Kredit & Sessiya:** jami kredit `{credits_sum}` (0-kredit: `{zero_credit_users}`), yakunlangan `{sess_finished}`, ochiq `{sess_in_prog}`\n"
+        f"🧩 **Mock baza (tasdiqlangan):** Mutax `{mb_spec}/35`, Standart `{mb_std}/5`, Ped `{mb_ped}/10` | Qoralama `{mb_draft}` | Buzilgan `{mb_broken}`\n"
+        f"📝 **Mavzuli qoralama:** `{q_draft}` ta\n"
+        f"🗂 **Manba & Kitob:** manba `{res_total}` (kam oʻqilgan `{res_empty}`), faylsiz kitob `{books_no_file}`\n\n"
+        f"**Nazorat xulosasi:**\n{warn_block}"
+    )
+
+
 # ---------------- START & SUBSCRIPTION ----------------
 
 @router.message(CommandStart())
@@ -703,6 +780,83 @@ async def admin_stats(message: Message):
     )
 
 
+# ---------------- BOT SALOMATLIGI (NAZORAT BO'LIMI) ----------------
+
+@router.message(F.text == "🩺 Bot salomatligi")
+async def admin_health(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        report = await build_health_report(conn)
+    await message.answer(report, parse_mode="Markdown", reply_markup=health_kb())
+
+
+@router.callback_query(F.data == "health_refresh")
+async def cb_health_refresh(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        report = await build_health_report(conn)
+    await call.message.edit_text(report, parse_mode="Markdown", reply_markup=health_kb())
+    await call.answer("🔄 Yangilandi")
+
+
+@router.callback_query(F.data == "health_ref")
+async def cb_health_ref(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT user_id, referrer_id, referral_count, referral_claimed FROM users WHERE referrer_id IS NOT NULL ORDER BY created_at DESC LIMIT 10"
+        )
+    if not rows:
+        await call.answer("Referal yozuvlari yoʻq.", show_alert=True)
+        return
+    lines = ["🔗 **Oxirgi 10 ta referal ulanish:**"]
+    for r in rows:
+        st = "✅" if r["referral_claimed"] else "⏳"
+        lines.append(f"{st} `{r['user_id']}` <- `{r['referrer_id']}` (ref: {r['referral_count']})")
+    await call.message.answer("\n".join(lines), parse_mode="Markdown")
+    await call.answer()
+
+
+@router.callback_query(F.data == "health_credits")
+async def cb_health_credits(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, user_id, score, total_questions, status, started_at FROM mock_sessions ORDER BY id DESC LIMIT 10"
+        )
+    if not rows:
+        await call.answer("Mock sessiyalar yoʻq.", show_alert=True)
+        return
+    lines = ["🎟 **Oxirgi 10 ta mock sessiya:**"]
+    for r in rows:
+        lines.append(f"#{r['id']} `{r['user_id']}` | `{r['status']}` | {r['score']}/{r['total_questions']}")
+    await call.message.answer("\n".join(lines), parse_mode="Markdown")
+    await call.answer()
+
+
+@router.callback_query(F.data == "health_books")
+async def cb_health_books(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, kind, title, LENGTH(TRIM(extracted_text)) AS tlen FROM mock_resources ORDER BY id DESC LIMIT 15"
+        )
+    if not rows:
+        await call.answer("Manbalar yoʻq.", show_alert=True)
+        return
+    lines = ["📚 **Mock manbalar oʻqilish auditi:**"]
+    for r in rows:
+        mark = "✅" if (r["tlen"] or 0) >= 200 else "⚠️"
+        lines.append(f"{mark} #{r['id']} [{r['kind']}] {r['title']} — {r['tlen'] or 0} belgi")
+    await call.message.answer("\n".join(lines))
+    await call.answer()
+
+
 # ---------------- MOCK MANBALAR (SPETSIFIKATSIYA & 3 KITOB) ----------------
 
 @router.message(F.text == "🗂 Mock manbalar (Spets. & Kitob)")
@@ -761,8 +915,9 @@ async def save_mock_resource(message: Message, state: FSMContext, bot: Bot):
             kind, title, file_id, file_name, extracted,
         )
     await state.clear()
+    warn = "\n⚠️ Matn juda kam/boʻsh oʻqildi (rasmli PDF boʻlishi mumkin)." if len(extracted.strip()) < 200 else ""
     await message.answer(
-        f"✅ Manba saqlandi (`{kind}`, ID: `{res_id}`): **{title}**\nOʻqilgan matn: {len(extracted)} belgi.",
+        f"✅ Manba saqlandi (`{kind}`, ID: `{res_id}`): **{title}**\nOʻqilgan matn: {len(extracted)} belgi.{warn}",
         parse_mode="Markdown",
         reply_markup=admin_menu(),
     )
@@ -1685,7 +1840,7 @@ async def main():
     global db_pool
     if not BOT_TOKEN or not DATABASE_URL:
         raise RuntimeError("BOT_TOKEN yoki DATABASE_URL yoʻq")
-    db_pool = await asyncpg.create_pool(DATABASE_URL)
+    db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
     await init_db(db_pool)
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
